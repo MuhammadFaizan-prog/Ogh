@@ -1,4 +1,4 @@
-package org.aossie.ogh
+package com.ogh.app
 
 import android.Manifest
 import android.content.ComponentName
@@ -39,16 +39,16 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.ViewModelProvider
-import org.aossie.ogh.oauth.OAuthConfig
-import org.aossie.ogh.oauth.OAuthManager
-import org.aossie.ogh.oauth.TokenManager
-import org.aossie.ogh.oauth.TwitchDeviceAuthClient
-import org.aossie.ogh.oauth.YouTubeApiClient
-import org.aossie.ogh.oauth.GoogleTokenRevoker
-import org.aossie.ogh.data.SecureDestinationStorage
-import org.aossie.ogh.data.SettingsRepository
-import org.aossie.ogh.viewmodel.StreamViewModel
-import org.aossie.ogh.ui.StreamPreview
+import com.ogh.app.oauth.OAuthConfig
+import com.ogh.app.oauth.OAuthManager
+import com.ogh.app.oauth.TokenManager
+import com.ogh.app.oauth.TwitchDeviceAuthClient
+import com.ogh.app.oauth.YouTubeApiClient
+import com.ogh.app.oauth.GoogleTokenRevoker
+import com.ogh.app.data.SecureDestinationStorage
+import com.ogh.app.data.SettingsRepository
+import com.ogh.app.viewmodel.StreamViewModel
+import com.ogh.app.ui.StreamPreview
 import com.ogh.shared.ui.AboutScreen
 import com.ogh.shared.ui.AboutUiState
 import com.ogh.shared.ui.AccountsScreen
@@ -354,7 +354,10 @@ class MainActivity : ComponentActivity() {
         tokenManager = TokenManager(applicationContext)
         oauthManager = OAuthManager(applicationContext, tokenManager)
         lifecycleScope.launch {
-            viewModel.restoreDestinations(destinationStorage.load()) { tokenManager.accounts.value.keys }
+            viewModel.restoreDestinations(
+                destinationStorage.load(),
+                accountsLoadedSuccessfully = tokenManager.accountsLoadedSuccessfully,
+            ) { tokenManager.accounts.value.keys }
             viewModel.destinationRepository.onChanged = destinationStorage::save
             currentScreen = if (viewModel.destinationRepository.destinations.value.isEmpty()) {
                 Screen.SETTINGS
@@ -367,6 +370,11 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    viewModel.destinationMessages.collect { message ->
+                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    }
+                }
                 combine(
                     viewModel.streamState,
                     viewModel.videoSettings,
@@ -390,6 +398,7 @@ class MainActivity : ComponentActivity() {
             val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
             val streamingStats by viewModel.streamingStats.collectAsStateWithLifecycle()
             val isSourceSwitching by viewModel.isSourceSwitching.collectAsStateWithLifecycle()
+            val destinationStatuses by viewModel.destinationStatuses.collectAsStateWithLifecycle()
             val destinations by viewModel.destinationRepository.destinations.collectAsStateWithLifecycle()
             val videoSettings by viewModel.videoSettings.collectAsStateWithLifecycle()
             val audioSettings by viewModel.audioSettings.collectAsStateWithLifecycle()
@@ -462,6 +471,7 @@ class MainActivity : ComponentActivity() {
                                     audioSettings = audioSettings,
                                     availableVideoSources = availableVideoSources,
                                     isSourceSwitching = isSourceSwitching,
+                                    destinationStatuses = destinationStatuses,
                                 ),
                                 previewContent = { modifier ->
                                     StreamPreview(
@@ -850,7 +860,7 @@ class MainActivity : ComponentActivity() {
     private fun disconnectProvider(provider: StreamingProvider) {
         lifecycleScope.launch {
             if (tokenManager.getAccount(provider) == null) return@launch
-            val disconnected = viewModel.removeProviderDestination(provider) {
+            viewModel.removeProviderDestination(provider) {
                 val account = tokenManager.getAccount(provider) ?: return@removeProviderDestination false
                 if (provider == StreamingProvider.YOUTUBE) {
                     val token = account.refreshToken ?: account.accessToken
@@ -885,12 +895,6 @@ class MainActivity : ComponentActivity() {
                 oauthManager.disconnect(provider)
                 true
             }
-            if (!disconnected) return@launch
-            Toast.makeText(
-                this@MainActivity,
-                "Disconnected from ${provider.displayName}",
-                Toast.LENGTH_SHORT,
-            ).show()
         }
     }
 

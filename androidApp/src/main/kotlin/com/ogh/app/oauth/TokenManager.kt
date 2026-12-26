@@ -1,4 +1,4 @@
-package org.aossie.ogh.oauth
+package com.ogh.app.oauth
 
 import android.content.Context
 import android.util.Log
@@ -23,6 +23,10 @@ class TokenManager(context: Context) {
     private val storage = runCatching { AndroidKeystoreTokenStorage(context) }
         .onFailure { Log.e(TAG, "Secure token storage is unavailable", it) }
         .getOrNull()
+
+    /** A partial read must not be interpreted as evidence of disconnection. */
+    var accountsLoadedSuccessfully: Boolean = storage != null
+        private set
 
     private val _accounts = MutableStateFlow<Map<StreamingProvider, ProviderAccount>>(emptyMap())
     val accounts: StateFlow<Map<StreamingProvider, ProviderAccount>> = _accounts.asStateFlow()
@@ -91,6 +95,7 @@ class TokenManager(context: Context) {
                     channelId = secureStorage.read("${key}_channel_id").orEmpty(),
                 )
             }.onFailure {
+                accountsLoadedSuccessfully = false
                 Log.e(TAG, "Failed to decrypt ${provider.displayName} account", it)
                 removeAccount(provider)
             }

@@ -1,4 +1,4 @@
-package org.aossie.ogh.data
+package com.ogh.app.data
 
 import android.content.Context
 import androidx.datastore.preferences.core.Preferences
@@ -27,6 +27,7 @@ interface AppSettingsStore {
 
 /** Provider selection contains only independent, non-secret on/off preferences. */
 interface ProviderDestinationSettings {
+    /** Absent keys represent providers without a saved choice. */
     suspend fun loadEnabled(): Map<StreamingProvider, Boolean>
     suspend fun setEnabled(provider: StreamingProvider, enabled: Boolean)
     suspend fun clearEnabled(provider: StreamingProvider)
@@ -54,9 +55,9 @@ class SettingsRepository(context: Context) : AppSettingsStore, ProviderDestinati
 
     override suspend fun loadEnabled(): Map<StreamingProvider, Boolean> {
         val preferences = dataStore.data.first()
-        return StreamingProvider.entries.associateWith { provider ->
-            preferences[providerEnabledKey(provider)] ?: true
-        }
+        return StreamingProvider.entries.mapNotNull { provider ->
+            preferences[providerEnabledKey(provider)]?.let { provider to it }
+        }.toMap()
     }
 
     override suspend fun setEnabled(provider: StreamingProvider, enabled: Boolean) {

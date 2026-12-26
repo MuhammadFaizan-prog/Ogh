@@ -1,14 +1,15 @@
-package org.aossie.ogh
+package com.ogh.app
 
-import org.aossie.ogh.data.AppSettingsStore
-import org.aossie.ogh.data.ProviderDestinationSettings
-import org.aossie.ogh.viewmodel.StreamViewModel
+import com.ogh.app.data.AppSettingsStore
+import com.ogh.app.data.ProviderDestinationSettings
+import com.ogh.app.viewmodel.StreamViewModel
 import com.ogh.shared.domain.AppSettings
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.LatencyMode
 import com.ogh.shared.domain.PrivacyStatus
 import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.DestinationConnectionStatus
 import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.VideoSettings
@@ -16,6 +17,7 @@ import com.ogh.shared.domain.VideoSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -190,23 +192,34 @@ class StreamViewModelTest {
             vm.toggleDestination(destination.id)
             runCurrent()
             assertTrue(vm.destinationRepository.getById(destination.id)!!.enabled)
-            assertTrue(store.loadEnabled().getValue(youtube))
+            assertFalse(youtube in store.loadEnabled())
+            assertTrue(vm.destinationMessages.first().contains("Could not save"))
             assertTrue(vm.statusMessage.value.orEmpty().contains("Could not save"))
 
             var disconnectCalls = 0
             val disconnect: suspend () -> Boolean = { disconnectCalls++; true }
-            assertFalse(vm.removeProviderDestination(youtube, disconnect))
-            assertEquals(0, disconnectCalls)
-            assertTrue(vm.destinationRepository.getById(destination.id)!!.enabled)
-            assertTrue(vm.statusMessage.value.orEmpty().contains("Could not clear"))
-
             store.failWrites = false
             vm.toggleDestination(destination.id)
             runCurrent()
-            assertFalse(vm.removeProviderDestination(youtube) { false })
+            assertFalse(vm.removeProviderDestination(youtube) {
+                // A restart during revocation must not turn the provider on.
+                assertEquals(false, store.loadEnabled()[youtube])
+                false
+            })
             assertFalse(store.loadEnabled().getValue(youtube))
             assertFalse(vm.destinationRepository.getById(destination.id)!!.enabled)
+            store.failWrites = true
             assertTrue(vm.removeProviderDestination(youtube, disconnect))
+            assertTrue(vm.destinationMessages.first().contains("could not clear"))
+            assertEquals(false, store.loadEnabled()[youtube])
+            store.failWrites = false
+            val restarted = StreamViewModel(providerSettings = store)
+            // A partial account read must not erase the absent provider's switch.
+            restarted.restoreDestinations(emptyList(), accountsLoadedSuccessfully = false) { setOf(twitch) }
+            assertFalse(restarted.destinationRepository.destinations.value.single().enabled)
+            assertEquals(false, store.loadEnabled()[youtube])
+            restarted.restoreDestinations(emptyList()) { setOf(twitch) }
+            assertFalse(youtube in store.loadEnabled())
             assertEquals(1, disconnectCalls)
             assertEquals(DestinationType.TWITCH_OAUTH, vm.destinationRepository.destinations.value.single().type)
             assertFalse(store.loadEnabled().getValue(twitch))
@@ -230,6 +243,13 @@ class StreamViewModelTest {
             runCurrent()
             assertFalse(vm.destinationRepository.destinations.value.single().enabled)
             assertTrue(vm.statusMessage.value.startsWith("Could not save"))
+            var disconnected = false
+            assertTrue(vm.removeProviderDestination(StreamingProvider.YOUTUBE) {
+                disconnected = true
+                true
+            })
+            assertTrue(disconnected)
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
         } finally {
             Dispatchers.resetMain()
         }
@@ -330,6 +350,8 @@ class StreamViewModelTest {
                 destination.colorHex,
             ),
         )
+        assertFalse(vm.removeProviderDestination(StreamingProvider.YOUTUBE) { error("Must stay locked") })
+        assertEquals("Stop streaming to change setup.", vm.destinationMessages.first())
         vm.toggleDestination(destination.id)
         vm.removeDestination(destination.id)
         vm.addProviderDestination(StreamingProvider.YOUTUBE)
@@ -553,6 +575,17 @@ class StreamViewModelTest {
         )
     }
 
+
+    @Test
+    fun destinationStatus_lateCallbackAfterSessionCleanupIsIgnored() {
+        val vm = StreamViewModel()
+        vm.beginPreparing()
+        vm.preparationFailed("Encoder failed")
+
+        vm.updateDestinationStatus("dest-1", DestinationConnectionStatus.LIVE)
+
+        assertTrue(vm.destinationStatuses.value.isEmpty())
+    }
 }
 
 private class DelayedFirstSaveStore : AppSettingsStore {
@@ -574,7 +607,7 @@ private class FakeProviderSettings(private val fail: Boolean = false) : Provider
 
     override suspend fun loadEnabled(): Map<StreamingProvider, Boolean> {
         if (fail) throw IOException("Test read error")
-        return StreamingProvider.entries.associateWith { enabled[it] ?: true }
+        return enabled.toMap()
     }
 
     override suspend fun setEnabled(provider: StreamingProvider, enabled: Boolean) {
@@ -583,7 +616,7 @@ private class FakeProviderSettings(private val fail: Boolean = false) : Provider
     }
 
     override suspend fun clearEnabled(provider: StreamingProvider) {
-        if (failWrites) throw IOException("Test clear error")
+        if (fail || failWrites) throw IOException("Test clear error")
         enabled.remove(provider)
     }
 }

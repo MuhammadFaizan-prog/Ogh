@@ -55,8 +55,9 @@ is retained until the user disconnects that provider, clears Ogh's application
 data, or uninstalls Ogh.
 
 Disconnecting a provider requests revocation and then deletes Ogh's local
-tokens, account information, and the saved destination switch choice. YouTube
-users can also revoke access from their
+tokens, account information, and saved destination switch choice. If the switch
+cannot be cleared, Ogh reports the failure and retries on startup when it can
+confirm the account is disconnected. YouTube users can also revoke access from their
 [Google Account connections page](https://myaccount.google.com/connections).
 
 ## User choices

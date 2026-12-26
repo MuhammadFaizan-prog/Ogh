@@ -1,18 +1,20 @@
-package org.aossie.ogh.viewmodel
+package com.ogh.app.viewmodel
 
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pedro.common.ConnectChecker
-import org.aossie.ogh.ScreenCaptureService
-import org.aossie.ogh.data.AppSettingsStore
-import org.aossie.ogh.data.ProviderDestinationSettings
+import com.ogh.app.ScreenCaptureService
+import com.ogh.app.data.AppSettingsStore
+import com.ogh.app.data.ProviderDestinationSettings
 import com.ogh.shared.data.DestinationRepository
 import com.ogh.shared.domain.AppSettings
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.Destination
+import com.ogh.shared.domain.DestinationConnectionStatus
 import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.LogLevel
+import com.ogh.shared.domain.PlannedEndpoint
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamEndpointPlanner
@@ -23,11 +25,12 @@ import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
 import com.ogh.shared.validation.RtmpValidator
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -52,6 +55,13 @@ class StreamViewModel(
     // --- Destination Management ---
     val destinationRepository = DestinationRepository()
     private val providerPreferenceLock = Mutex()
+    private val destinationNotices = Channel<String>(Channel.BUFFERED)
+    val destinationMessages = destinationNotices.receiveAsFlow()
+
+    private fun destinationError(message: String) {
+        _statusMessage.value = message
+        destinationNotices.trySend(message)
+    }
 
     // --- Stream State ---
     private val _streamState = MutableStateFlow(StreamState.IDLE)
@@ -65,6 +75,11 @@ class StreamViewModel(
 
     private val _isSourceSwitching = MutableStateFlow(false)
     val isSourceSwitching: StateFlow<Boolean> = _isSourceSwitching.asStateFlow()
+
+    /** RTMP state of each destination in the current session, keyed by destination ID. */
+    private val _destinationStatuses = MutableStateFlow<Map<String, DestinationConnectionStatus>>(emptyMap())
+    val destinationStatuses: StateFlow<Map<String, DestinationConnectionStatus>> =
+        _destinationStatuses.asStateFlow()
 
     // --- Settings ---
     private val _videoSettings = MutableStateFlow(VideoSettings())
@@ -175,7 +190,7 @@ class StreamViewModel(
                     store.setEnabled(provider, enabled)
                     destinationRepository.updateDestination(current.copy(enabled = enabled))
                 } catch (_: IOException) {
-                    _statusMessage.value = "Could not save the ${provider.displayName} destination setting."
+                    destinationError("Could not save the ${provider.displayName} destination setting.")
                 }
             }
         }
@@ -184,61 +199,61 @@ class StreamViewModel(
     /** Restores connected accounts without defaulting to on if preferences cannot be read. */
     suspend fun restoreDestinations(
         manual: List<Destination>,
+        accountsLoadedSuccessfully: Boolean = true,
         connectedProviders: () -> Set<StreamingProvider>,
     ) = providerPreferenceLock.withLock {
         val states = loadProviderDestinationStates()
+        val connected = connectedProviders()
         destinationRepository.restoreDestinations(
             manual,
-            connectedProviders().associateWith { states[it] == true },
+            connected.associateWith { states?.getOrDefault(it, true) == true },
         )
+        // Retry interrupted cleanup only when the account list is authoritative.
+        if (accountsLoadedSuccessfully && states != null) {
+            for (provider in states.keys - connected) clearDisconnectedChoice(provider)
+        }
     }
 
     /** Adds the one destination owned by a newly connected provider account. */
     suspend fun addProviderDestination(provider: StreamingProvider) = providerPreferenceLock.withLock {
         if (!_streamState.value.locksConfiguration) {
-            val enabled = loadProviderDestinationStates()[provider] == true
+            val enabled = loadProviderDestinationStates()?.getOrDefault(provider, true) == true
             destinationRepository.addProviderDestination(provider, enabled)
         }
     }
 
-    /** Clears the saved choice before disconnecting so a failed cleanup can be retried. */
+    /** Keep the saved choice throughout revocation, including cancellation or process death. */
     suspend fun removeProviderDestination(
         provider: StreamingProvider,
         disconnect: suspend () -> Boolean = { true },
     ): Boolean = providerPreferenceLock.withLock {
-        if (_streamState.value.locksConfiguration) return@withLock false
-        val store = providerSettings
-        val previousEnabled: Boolean?
-        try {
-            previousEnabled = store?.loadEnabled()?.get(provider)
-            store?.clearEnabled(provider)
-        } catch (_: IOException) {
-            _statusMessage.value = "Could not clear the ${provider.displayName} destination setting."
+        if (_streamState.value.locksConfiguration) {
+            destinationNotices.trySend(CONFIGURATION_LOCKED_MESSAGE)
             return@withLock false
         }
-        var disconnected = false
-        try {
-            disconnected = disconnect()
-        } finally {
-            if (!disconnected && previousEnabled != null) {
-                try {
-                    withContext(NonCancellable) { store.setEnabled(provider, previousEnabled) }
-                } catch (_: IOException) {
-                    _statusMessage.value = "Could not restore the ${provider.displayName} destination setting."
-                }
-            }
-        }
-        if (!disconnected) return@withLock false
+        if (!disconnect()) return@withLock false
         destinationRepository.removeProviderDestination(provider)
+        if (clearDisconnectedChoice(provider)) {
+            destinationNotices.trySend("Disconnected from ${provider.displayName}")
+        }
         true
     }
 
-    private suspend fun loadProviderDestinationStates(): Map<StreamingProvider, Boolean> =
+    private suspend fun clearDisconnectedChoice(provider: StreamingProvider): Boolean =
         try {
-            providerSettings?.loadEnabled() ?: StreamingProvider.entries.associateWith { true }
+            providerSettings?.clearEnabled(provider)
+            true
         } catch (_: IOException) {
-            _statusMessage.value = "Could not load provider destination settings. Provider destinations are off."
-            emptyMap()
+            destinationError("Disconnected from ${provider.displayName} but could not clear its switch. Will retry on startup.")
+            false
+        }
+
+    private suspend fun loadProviderDestinationStates(): Map<StreamingProvider, Boolean>? =
+        try {
+            providerSettings?.loadEnabled() ?: emptyMap()
+        } catch (_: IOException) {
+            destinationError("Could not load provider destination settings. Provider destinations are off.")
+            null
         }
 
     // --- Settings Updates ---
@@ -340,6 +355,7 @@ class StreamViewModel(
         if (_streamState.value.locksConfiguration) return false
         _streamState.value = StreamState.PREPARING
         _statusMessage.value = "Preparing stream…"
+        _destinationStatuses.value = emptyMap()
         stopRequested = false
         return true
     }
@@ -349,6 +365,7 @@ class StreamViewModel(
         _streamState.value = if (isError) StreamState.ERROR else StreamState.IDLE
         _statusMessage.value = message
         _isSourceSwitching.value = false
+        _destinationStatuses.value = emptyMap()
         providerEndpoints = emptyMap()
     }
 
@@ -382,7 +399,8 @@ class StreamViewModel(
 
         service.connectionCallback = this
 
-        val endpoints = enabledStreamEndpoints()
+        val targets = enabledStreamTargets()
+        val endpoints = targets.map(PlannedEndpoint::endpoint)
         if (endpoints.isEmpty()) {
             _streamState.value = StreamState.ERROR
             _statusMessage.value = "No stream endpoints are available"
@@ -412,6 +430,10 @@ class StreamViewModel(
             "Starting stream to ${endpoints.size} enabled destination(s)",
         )
         streamStartTimeMs = System.currentTimeMillis()
+
+        service.bindDestinationStatusListener(
+            destinationStatusListenerFor(targets.map(PlannedEndpoint::destinationId)),
+        )
 
         if (!service.startStreams(endpoints)) {
             streamStartTimeMs = 0
@@ -494,10 +516,35 @@ class StreamViewModel(
         )
 
     internal fun enabledStreamEndpoints(): List<String> =
-        StreamEndpointPlanner.enabledEndpoints(
+        enabledStreamTargets().map(PlannedEndpoint::endpoint)
+
+    private fun enabledStreamTargets(): List<PlannedEndpoint> =
+        StreamEndpointPlanner.enabledTargets(
             destinations = destinationRepository.destinations.value,
             providerEndpoints = providerEndpoints,
         )
+
+    /**
+     * Starts this session's status map with every destination connecting and returns
+     * the listener for its outputs. Output indexes follow endpoint order, so each
+     * index maps back to its destination. The service only delivers reports from the
+     * pipeline this listener is bound to.
+     */
+    internal fun destinationStatusListenerFor(
+        destinationIds: List<String>,
+    ): (index: Int, status: DestinationConnectionStatus) -> Unit {
+        _destinationStatuses.value = destinationIds.associateWith { DestinationConnectionStatus.CONNECTING }
+        return { index, status ->
+            destinationIds.getOrNull(index)?.let { id -> updateDestinationStatus(id, status) }
+        }
+    }
+
+    /** Called from RTMP threads; ignored once the session's status map has been cleared. */
+    internal fun updateDestinationStatus(destinationId: String, status: DestinationConnectionStatus) {
+        _destinationStatuses.update { current ->
+            if (destinationId in current) current + (destinationId to status) else current
+        }
+    }
 
     /** Stops the active stream. */
     fun stopStreaming() {
@@ -507,6 +554,7 @@ class StreamViewModel(
         _statusMessage.value = "Stream stopped"
         _isSourceSwitching.value = false
         _streamingStats.value = StreamingStats()
+        _destinationStatuses.value = emptyMap()
         providerEndpoints = emptyMap()
         log(Subsystems.STREAMER, LogLevel.INFO, "Stream stopped by user")
     }
