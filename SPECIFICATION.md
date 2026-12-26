@@ -170,13 +170,18 @@ disabled, and in the Preview destination strip. A provider is either
 disconnected, in a connection operation, or connected with its locally retained
 account label.
 Connecting creates exactly one provider-managed destination. Its switch starts
-on unless there is a saved choice. Ogh stores the YouTube and Twitch choices
-independently and restores them after activity recreation or app restart.
+on, replacing any choice left by an earlier account of that provider. Ogh
+stores the YouTube and Twitch choices independently and restores them after
+app restart; activity recreation during a session keeps the session's list.
 If those preferences cannot be read, provider destinations stay off. Failed
-switch writes leave the switch unchanged and display an error. The saved
-choice stays in place during revocation. Successful disconnection removes
-the account and destination before clearing the switch. If cleanup fails,
-Ogh warns the user and retries on startup for confirmed disconnected accounts.
+switch writes leave the switch unchanged and display an error until a retry
+succeeds. The saved choice stays in place during revocation. Revocation
+holds up Go Live only while that provider's destination is enabled. If a new
+connection replaces the account during revocation, the new account keeps its
+credentials and destination. Successful disconnection removes the account and
+destination before clearing the switch. Google's `invalid_token` answer counts
+as revoked. If cleanup fails, Ogh warns the user and retries on startup for
+confirmed disconnected accounts.
 
 Provider destinations store no ingest key. Their `DestinationType` is
 `YOUTUBE_OAUTH` or `TWITCH_OAUTH`, and their endpoint is resolved in memory for

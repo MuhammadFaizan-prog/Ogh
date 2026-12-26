@@ -14,7 +14,9 @@ import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -201,11 +203,11 @@ class StreamViewModelTest {
             store.failWrites = false
             vm.toggleDestination(destination.id)
             runCurrent()
-            assertFalse(vm.removeProviderDestination(youtube) {
+            assertFalse(vm.removeProviderDestination(youtube, revoke = {
                 // A restart during revocation must not turn the provider on.
                 assertEquals(false, store.loadEnabled()[youtube])
                 false
-            })
+            }))
             assertFalse(store.loadEnabled().getValue(youtube))
             assertFalse(vm.destinationRepository.getById(destination.id)!!.enabled)
             store.failWrites = true
@@ -244,12 +246,168 @@ class StreamViewModelTest {
             assertFalse(vm.destinationRepository.destinations.value.single().enabled)
             assertTrue(vm.statusMessage.value.startsWith("Could not save"))
             var disconnected = false
-            assertTrue(vm.removeProviderDestination(StreamingProvider.YOUTUBE) {
+            assertTrue(vm.removeProviderDestination(StreamingProvider.YOUTUBE, revoke = {
                 disconnected = true
                 true
-            })
+            }))
             assertTrue(disconnected)
             assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerRevocation_blocksGoLiveOnlyWhenThatProviderIsEnabled() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            store.setEnabled(StreamingProvider.YOUTUBE, false)
+            val vm = StreamViewModel(providerSettings = store)
+            vm.addDestination("Manual", "rtmps://example.com/live", "fake-key")
+            val manual = vm.destinationRepository.destinations.value.single()
+            vm.restoreDestinations(listOf(manual)) { setOf(StreamingProvider.YOUTUBE, StreamingProvider.TWITCH) }
+            val revocation = CompletableDeferred<Boolean>()
+            val disconnect = async {
+                vm.removeProviderDestination(StreamingProvider.YOUTUBE, revoke = { revocation.await() })
+            }
+            runCurrent()
+
+            // YouTube is off, so the manual and Twitch targets can go live while it is revoked.
+            assertNull(vm.validateForStreaming())
+            val twitch = vm.destinationRepository.destinations.value.single { it.type == DestinationType.TWITCH_OAUTH }
+            vm.toggleDestination(twitch.id)
+            runCurrent()
+            assertFalse(vm.destinationRepository.getById(twitch.id)!!.enabled)
+
+            revocation.complete(true)
+            assertTrue(disconnect.await())
+            assertTrue(vm.destinationRepository.destinations.value.none { it.type == DestinationType.YOUTUBE_OAUTH })
+
+            val enabledRevocation = CompletableDeferred<Boolean>()
+            vm.addProviderDestination(StreamingProvider.YOUTUBE)
+            val second = async {
+                vm.removeProviderDestination(StreamingProvider.YOUTUBE, revoke = { enabledRevocation.await() })
+            }
+            runCurrent()
+            assertEquals("Wait for YouTube to finish disconnecting.", vm.validateForStreaming())
+            enabledRevocation.complete(false)
+            assertFalse(second.await())
+            assertNull(vm.validateForStreaming())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerRevocation_keepsAccountThatReplacedItMeanwhile() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            store.setEnabled(StreamingProvider.TWITCH, false)
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.TWITCH) }
+            var storedAccount = "old"
+            var forgotten = false
+            val revocation = CompletableDeferred<Boolean>()
+            val disconnect = async {
+                vm.removeProviderDestination(
+                    StreamingProvider.TWITCH,
+                    revoke = { revocation.await() },
+                    ownsAccount = { storedAccount == "old" },
+                    forgetAccount = { forgotten = true },
+                )
+            }
+            runCurrent()
+
+            storedAccount = "new"
+            assertTrue(vm.addProviderDestination(StreamingProvider.TWITCH) { storedAccount == "new" })
+            revocation.complete(true)
+
+            assertFalse(disconnect.await())
+            assertFalse(forgotten)
+            val destination = vm.destinationRepository.destinations.value.single()
+            assertEquals(DestinationType.TWITCH_OAUTH, destination.type)
+            assertTrue(destination.enabled)
+            assertEquals(true, store.loadEnabled()[StreamingProvider.TWITCH])
+
+            // A connection whose account was removed while it waited is not reported as connected.
+            assertTrue(vm.removeProviderDestination(StreamingProvider.TWITCH))
+            assertFalse(vm.addProviderDestination(StreamingProvider.TWITCH) { false })
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerReconnect_afterFailedClearStartsOn() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            store.setEnabled(StreamingProvider.YOUTUBE, false)
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE) }
+            store.failWrites = true
+            assertTrue(vm.removeProviderDestination(StreamingProvider.YOUTUBE))
+            assertEquals(false, store.loadEnabled()[StreamingProvider.YOUTUBE])
+
+            store.failWrites = false
+            assertTrue(vm.addProviderDestination(StreamingProvider.YOUTUBE))
+            assertTrue(vm.destinationRepository.destinations.value.single().enabled)
+            assertEquals(true, store.loadEnabled()[StreamingProvider.YOUTUBE])
+
+            val restarted = StreamViewModel(providerSettings = store)
+            restarted.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE) }
+            assertTrue(restarted.destinationRepository.destinations.value.single().enabled)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSwitch_successfulRetryClearsItsSaveError() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE) }
+            val destination = vm.destinationRepository.destinations.value.single()
+
+            store.failWrites = true
+            vm.toggleDestination(destination.id)
+            runCurrent()
+            assertEquals("Could not save the YouTube destination setting.", vm.statusMessage.value)
+
+            store.failWrites = false
+            vm.toggleDestination(destination.id)
+            runCurrent()
+            assertFalse(vm.destinationRepository.getById(destination.id)!!.enabled)
+            assertEquals("Ready to stream", vm.statusMessage.value)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun restoreDestinations_duringSessionKeepsTheSessionsList() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE) }
+            assertTrue(vm.beginPreparing())
+
+            store.failReads = true
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE) }
+
+            assertTrue(vm.destinationRepository.destinations.value.single().enabled)
+            assertEquals("Preparing stream…", vm.statusMessage.value)
         } finally {
             Dispatchers.resetMain()
         }
@@ -603,10 +761,11 @@ private class DelayedFirstSaveStore : AppSettingsStore {
 
 private class FakeProviderSettings(private val fail: Boolean = false) : ProviderDestinationSettings {
     var failWrites = false
+    var failReads = false
     private val enabled = mutableMapOf<StreamingProvider, Boolean>()
 
     override suspend fun loadEnabled(): Map<StreamingProvider, Boolean> {
-        if (fail) throw IOException("Test read error")
+        if (fail || failReads) throw IOException("Test read error")
         return enabled.toMap()
     }
 

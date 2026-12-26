@@ -55,6 +55,9 @@ class StreamViewModel(
     // --- Destination Management ---
     val destinationRepository = DestinationRepository()
     private val providerPreferenceLock = Mutex()
+    private val disconnectingProviders = mutableSetOf<StreamingProvider>()
+    private var destinationsRestored = false
+    private var statusBeforeSwitchSaveError: String? = null
     private val destinationNotices = Channel<String>(Channel.BUFFERED)
     val destinationMessages = destinationNotices.receiveAsFlow()
 
@@ -67,7 +70,7 @@ class StreamViewModel(
     private val _streamState = MutableStateFlow(StreamState.IDLE)
     val streamState: StateFlow<StreamState> = _streamState.asStateFlow()
 
-    private val _statusMessage = MutableStateFlow("Ready to stream")
+    private val _statusMessage = MutableStateFlow(READY_MESSAGE)
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
 
     private val _streamingStats = MutableStateFlow(StreamingStats())
@@ -170,11 +173,7 @@ class StreamViewModel(
     fun toggleDestination(id: String) {
         if (_streamState.value.locksConfiguration) return
         val destination = destinationRepository.getById(id) ?: return
-        val provider = when (destination.type) {
-            DestinationType.RTMP_MANUAL -> null
-            DestinationType.YOUTUBE_OAUTH -> StreamingProvider.YOUTUBE
-            DestinationType.TWITCH_OAUTH -> StreamingProvider.TWITCH
-        }
+        val provider = providerOf(destination.type)
         val store = providerSettings
         if (provider == null || store == null) {
             destinationRepository.toggleEnabled(id)
@@ -184,13 +183,23 @@ class StreamViewModel(
         viewModelScope.launch {
             providerPreferenceLock.withLock {
                 if (_streamState.value.locksConfiguration) return@withLock
+                // The account is being revoked; its destination is about to be removed.
+                if (provider in disconnectingProviders) return@withLock
                 val current = destinationRepository.getById(id) ?: return@withLock
                 val enabled = !current.enabled
+                val saveError = switchSaveError(provider)
                 try {
                     store.setEnabled(provider, enabled)
                     destinationRepository.updateDestination(current.copy(enabled = enabled))
+                    if (_statusMessage.value == saveError) {
+                        _statusMessage.value = statusBeforeSwitchSaveError ?: READY_MESSAGE
+                        statusBeforeSwitchSaveError = null
+                    }
                 } catch (_: IOException) {
-                    destinationError("Could not save the ${provider.displayName} destination setting.")
+                    if (_statusMessage.value !in switchSaveErrors) {
+                        statusBeforeSwitchSaveError = _statusMessage.value
+                    }
+                    destinationError(saveError)
                 }
             }
         }
@@ -202,41 +211,97 @@ class StreamViewModel(
         accountsLoadedSuccessfully: Boolean = true,
         connectedProviders: () -> Set<StreamingProvider>,
     ) = providerPreferenceLock.withLock {
+        // Activity recreation during a session keeps the list the session started with.
+        if (destinationsRestored && _streamState.value.locksConfiguration) return@withLock
         val states = loadProviderDestinationStates()
         val connected = connectedProviders()
         destinationRepository.restoreDestinations(
             manual,
             connected.associateWith { states?.getOrDefault(it, true) == true },
         )
+        destinationsRestored = true
         // Retry interrupted cleanup only when the account list is authoritative.
         if (accountsLoadedSuccessfully && states != null) {
             for (provider in states.keys - connected) clearDisconnectedChoice(provider)
         }
     }
 
-    /** Adds the one destination owned by a newly connected provider account. */
-    suspend fun addProviderDestination(provider: StreamingProvider) = providerPreferenceLock.withLock {
-        if (!_streamState.value.locksConfiguration) {
-            val enabled = loadProviderDestinationStates()?.getOrDefault(provider, true) == true
-            destinationRepository.addProviderDestination(provider, enabled)
-        }
-    }
-
-    /** Keep the saved choice throughout revocation, including cancellation or process death. */
-    suspend fun removeProviderDestination(
+    /**
+     * Adds the destination of a newly connected provider account, switched on like any fresh
+     * connection. A choice left by an earlier account of the provider is overwritten rather than
+     * inherited. Returns false when [isCurrentAccount] reports that the account was removed while
+     * this call waited, so the caller does not report a connection that no longer exists.
+     */
+    suspend fun addProviderDestination(
         provider: StreamingProvider,
-        disconnect: suspend () -> Boolean = { true },
+        isCurrentAccount: () -> Boolean = { true },
     ): Boolean = providerPreferenceLock.withLock {
-        if (_streamState.value.locksConfiguration) {
-            destinationNotices.trySend(CONFIGURATION_LOCKED_MESSAGE)
-            return@withLock false
+        if (_streamState.value.locksConfiguration) return@withLock true
+        if (!isCurrentAccount()) return@withLock false
+        try {
+            providerSettings?.setEnabled(provider, true)
+        } catch (_: IOException) {
+            destinationError(
+                "Connected to ${provider.displayName}, but could not save its switch. " +
+                    "It may be off after the app restarts.",
+            )
         }
-        if (!disconnect()) return@withLock false
-        destinationRepository.removeProviderDestination(provider)
-        if (clearDisconnectedChoice(provider)) {
-            destinationNotices.trySend("Disconnected from ${provider.displayName}")
+        destinationRepository.addProviderDestination(provider, enabled = true)
+        destinationRepository.destinations.value.firstOrNull { providerOf(it.type) == provider }?.let { existing ->
+            if (!existing.enabled) destinationRepository.updateDestination(existing.copy(enabled = true))
         }
         true
+    }
+
+    /**
+     * Revokes a provider account, then removes its destination and saved choice.
+     *
+     * The preference lock is not held during [revoke], so a slow revocation never blocks Go Live
+     * for other destinations or switch changes for other providers. The saved choice is kept until
+     * revocation succeeds, including on cancellation or process death. [ownsAccount] is checked
+     * after revocation: when a new connection has replaced the account meanwhile, the replacement
+     * keeps its credentials and destination.
+     */
+    suspend fun removeProviderDestination(
+        provider: StreamingProvider,
+        revoke: suspend () -> Boolean = { true },
+        ownsAccount: () -> Boolean = { true },
+        forgetAccount: () -> Unit = {},
+    ): Boolean {
+        val started = providerPreferenceLock.withLock {
+            when {
+                _streamState.value.locksConfiguration -> {
+                    destinationNotices.trySend(CONFIGURATION_LOCKED_MESSAGE)
+                    false
+                }
+                provider in disconnectingProviders -> false
+                else -> {
+                    disconnectingProviders += provider
+                    true
+                }
+            }
+        }
+        if (!started) return false
+        try {
+            if (!revoke()) return false
+            return providerPreferenceLock.withLock {
+                // Nothing may suspend between the ownership check and the deletion below.
+                if (!ownsAccount()) {
+                    destinationNotices.trySend(
+                        "${provider.displayName} was connected again during disconnection. The new connection was kept.",
+                    )
+                    return@withLock false
+                }
+                forgetAccount()
+                destinationRepository.removeProviderDestination(provider)
+                if (clearDisconnectedChoice(provider)) {
+                    destinationNotices.trySend("Disconnected from ${provider.displayName}")
+                }
+                true
+            }
+        } finally {
+            disconnectingProviders -= provider
+        }
     }
 
     private suspend fun clearDisconnectedChoice(provider: StreamingProvider): Boolean =
@@ -255,6 +320,17 @@ class StreamViewModel(
             destinationError("Could not load provider destination settings. Provider destinations are off.")
             null
         }
+
+    private fun providerOf(type: DestinationType): StreamingProvider? = when (type) {
+        DestinationType.RTMP_MANUAL -> null
+        DestinationType.YOUTUBE_OAUTH -> StreamingProvider.YOUTUBE
+        DestinationType.TWITCH_OAUTH -> StreamingProvider.TWITCH
+    }
+
+    private fun switchSaveError(provider: StreamingProvider) =
+        "Could not save the ${provider.displayName} destination setting."
+
+    private val switchSaveErrors = StreamingProvider.entries.map(::switchSaveError).toSet()
 
     // --- Settings Updates ---
 
@@ -347,6 +423,10 @@ class StreamViewModel(
         if (providerPreferenceLock.isLocked) return "Wait for destination settings to finish saving."
         val enabled = destinationRepository.getEnabledDestinations()
         if (enabled.isEmpty()) return "No enabled destinations. Add at least one destination."
+        // Only an enabled provider that is being disconnected holds up Go Live.
+        enabled.firstNotNullOfOrNull { destination ->
+            providerOf(destination.type)?.takeIf { it in disconnectingProviders }
+        }?.let { return "Wait for ${it.displayName} to finish disconnecting." }
         return null
     }
 
@@ -640,6 +720,7 @@ class StreamViewModel(
 
     private companion object {
         const val CONFIGURATION_LOCKED_MESSAGE = "Stop streaming to change setup."
+        const val READY_MESSAGE = "Ready to stream"
         val LOGGER: Logger = Logger.getLogger(StreamViewModel::class.java.name)
     }
 }

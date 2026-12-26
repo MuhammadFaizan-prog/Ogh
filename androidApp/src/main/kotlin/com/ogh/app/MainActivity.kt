@@ -61,12 +61,14 @@ import com.ogh.shared.ui.navigation.NavTab
 import com.ogh.shared.ui.navigation.OghNavigationBar
 import com.ogh.shared.ui.navigation.Screen
 import com.ogh.shared.ui.theme.OghTheme
+import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
@@ -322,10 +324,16 @@ class MainActivity : ComponentActivity() {
                             ).show()
                             return@launch
                         }
-                        viewModel.addProviderDestination(resolvedAccount.provider)
+                        val connected = viewModel.addProviderDestination(provider) {
+                            tokenManager.getAccount(provider) == resolvedAccount
+                        }
                         Toast.makeText(
                             this@MainActivity,
-                            "Connected to ${provider.displayName}",
+                            if (connected) {
+                                "Connected to ${provider.displayName}"
+                            } else {
+                                "${provider.displayName} was disconnected while connecting. Connect again."
+                            },
                             Toast.LENGTH_SHORT,
                         ).show()
                     }
@@ -845,8 +853,14 @@ class MainActivity : ComponentActivity() {
                 if (!tokenManager.saveAccount(account)) {
                     error("Secure token storage is unavailable")
                 }
-                viewModel.addProviderDestination(StreamingProvider.TWITCH)
-                Toast.makeText(this@MainActivity, "Connected to Twitch", Toast.LENGTH_SHORT).show()
+                val connected = viewModel.addProviderDestination(StreamingProvider.TWITCH) {
+                    tokenManager.getAccount(StreamingProvider.TWITCH) == account
+                }
+                Toast.makeText(
+                    this@MainActivity,
+                    if (connected) "Connected to Twitch" else "Twitch was disconnected while connecting. Connect again.",
+                    Toast.LENGTH_SHORT,
+                ).show()
             }.onFailure { error ->
                 Toast.makeText(
                     this@MainActivity,
@@ -859,43 +873,48 @@ class MainActivity : ComponentActivity() {
 
     private fun disconnectProvider(provider: StreamingProvider) {
         lifecycleScope.launch {
-            if (tokenManager.getAccount(provider) == null) return@launch
-            viewModel.removeProviderDestination(provider) {
-                val account = tokenManager.getAccount(provider) ?: return@removeProviderDestination false
-                if (provider == StreamingProvider.YOUTUBE) {
-                    val token = account.refreshToken ?: account.accessToken
-                    val revoked = runCatching {
-                        withContext(Dispatchers.IO) { googleTokenRevoker.revoke(token) }
-                    }
-                    if (revoked.isFailure) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Could not revoke YouTube access. Check your connection and try again.",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        return@removeProviderDestination false
-                    }
-                } else if (provider == StreamingProvider.TWITCH) {
-                    val clientId = OAuthConfig.getClientId(provider, this@MainActivity)
-                        ?: error("Configure the Twitch client ID")
-                    val revoked = runCatching {
-                        withContext(Dispatchers.IO) {
-                            twitchAuthClient.revoke(clientId, account.accessToken)
-                        }
-                    }
-                    if (revoked.isFailure) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Could not revoke Twitch access. Check your connection and try again.",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        return@removeProviderDestination false
+            val account = tokenManager.getAccount(provider) ?: return@launch
+            viewModel.removeProviderDestination(
+                provider,
+                revoke = { revokeProviderAccess(provider, account) },
+                // A connection completed during revocation owns the stored account now.
+                ownsAccount = { tokenManager.getAccount(provider) == account },
+                forgetAccount = { oauthManager.disconnect(provider) },
+            )
+        }
+    }
+
+    /** Returns false, after telling the user, when the provider could not revoke the account. */
+    private suspend fun revokeProviderAccess(
+        provider: StreamingProvider,
+        account: ProviderAccount,
+    ): Boolean {
+        val revoked = try {
+            withContext(Dispatchers.IO) {
+                when (provider) {
+                    StreamingProvider.YOUTUBE ->
+                        googleTokenRevoker.revoke(account.refreshToken ?: account.accessToken)
+                    StreamingProvider.TWITCH -> {
+                        val clientId = OAuthConfig.getClientId(provider, this@MainActivity)
+                            ?: error("Configure the Twitch client ID")
+                        twitchAuthClient.revoke(clientId, account.accessToken)
                     }
                 }
-                oauthManager.disconnect(provider)
-                true
             }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
+        if (!revoked) {
+            Toast.makeText(
+                this,
+                "Could not revoke ${provider.displayName} access. Check your connection and try again.",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        return revoked
     }
 
     /**
