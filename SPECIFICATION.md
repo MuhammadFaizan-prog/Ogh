@@ -170,12 +170,15 @@ disabled, and in the Preview destination strip. A provider is either
 disconnected, in a connection operation, or connected with its locally retained
 account label.
 Connecting creates exactly one provider-managed destination. Its switch starts
-on, replacing any choice left by an earlier account of that provider. Ogh
+on, replacing any choice left by an earlier account of that provider. An
+authorization that completes while the provider is already connected leaves
+its switch as the user set it. A connection completed during a session saves
+its choice and appears once the session ends. Ogh
 stores the YouTube and Twitch choices independently and restores them after
 app restart; activity recreation during a session keeps the session's list.
 If those preferences cannot be read, provider destinations stay off. Failed
-switch writes leave the switch unchanged and display an error until a retry
-succeeds. The saved choice stays in place during revocation. Revocation
+switch writes leave the switch unchanged and display an error until a switch
+is saved, which also clears a preference read error. The saved choice stays in place during revocation. Revocation
 holds up Go Live only while that provider's destination is enabled. If a new
 connection replaces the account during revocation, the new account keeps its
 credentials and destination. Successful disconnection removes the account and

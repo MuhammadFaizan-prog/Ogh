@@ -413,6 +413,122 @@ class StreamViewModelTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSwitch_successfulSaveClearsRestoreReadError() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            store.failReads = true
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE, StreamingProvider.TWITCH) }
+            val loadError = "Could not load provider destination settings. Provider destinations are off."
+            assertEquals(loadError, vm.statusMessage.value)
+            store.failReads = false
+            val youtube = vm.destinationRepository.destinations.value.single { it.type == DestinationType.YOUTUBE_OAUTH }
+            val twitch = vm.destinationRepository.destinations.value.single { it.type == DestinationType.TWITCH_OAUTH }
+
+            // A failed save must not keep the read error to restore after a later success.
+            store.failWrites = true
+            vm.toggleDestination(youtube.id)
+            runCurrent()
+            assertEquals("Could not save the YouTube destination setting.", vm.statusMessage.value)
+            store.failWrites = false
+            vm.toggleDestination(youtube.id)
+            runCurrent()
+            assertTrue(vm.destinationRepository.getById(youtube.id)!!.enabled)
+            assertEquals("Ready to stream", vm.statusMessage.value)
+
+            // A first successful save also clears it.
+            val restarted = StreamViewModel(providerSettings = FakeProviderSettings().apply { failReads = true })
+            restarted.restoreDestinations(emptyList()) { setOf(StreamingProvider.TWITCH) }
+            assertEquals(loadError, restarted.statusMessage.value)
+            restarted.toggleDestination(twitch.id)
+            runCurrent()
+            assertTrue(restarted.destinationRepository.getById(twitch.id)!!.enabled)
+            assertEquals("Ready to stream", restarted.statusMessage.value)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerConnection_laterAuthorizationKeepsNewerSwitchChoice() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val vm = StreamViewModel(providerSettings = store)
+            assertTrue(vm.addProviderDestination(StreamingProvider.TWITCH))
+            val twitch = vm.destinationRepository.destinations.value.single()
+            vm.toggleDestination(twitch.id)
+            runCurrent()
+            assertFalse(vm.destinationRepository.getById(twitch.id)!!.enabled)
+
+            // A second pending authorization completes after the user switched Twitch off.
+            assertTrue(vm.addProviderDestination(StreamingProvider.TWITCH))
+            assertFalse(vm.destinationRepository.getById(twitch.id)!!.enabled)
+            assertEquals(false, store.loadEnabled()[StreamingProvider.TWITCH])
+            assertTrue(vm.enabledStreamEndpoints().isEmpty())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerConnection_duringSessionSavesChoiceAndShowsAfterSession() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            store.setEnabled(StreamingProvider.YOUTUBE, false)
+            val vm = StreamViewModel(providerSettings = store)
+            vm.addDestination("Manual", "rtmps://example.com/live", "fake-key")
+            val manual = vm.destinationRepository.destinations.value.single()
+            vm.restoreDestinations(listOf(manual)) { setOf(StreamingProvider.YOUTUBE) }
+            var storedAccount = "old"
+            val revocation = CompletableDeferred<Boolean>()
+            val disconnect = async {
+                vm.removeProviderDestination(
+                    StreamingProvider.YOUTUBE,
+                    revoke = { revocation.await() },
+                    ownsAccount = { storedAccount == "old" },
+                )
+            }
+            runCurrent()
+
+            // YouTube is off, so a manual-only stream starts while it is revoked.
+            assertNull(vm.validateForStreaming())
+            assertTrue(vm.beginPreparing())
+            val sessionList = vm.destinationRepository.destinations.value
+            storedAccount = "new"
+            assertTrue(vm.addProviderDestination(StreamingProvider.YOUTUBE) { storedAccount == "new" })
+            assertTrue(vm.addProviderDestination(StreamingProvider.TWITCH))
+            assertEquals(sessionList, vm.destinationRepository.destinations.value)
+            assertEquals(true, store.loadEnabled()[StreamingProvider.YOUTUBE])
+            assertEquals(true, store.loadEnabled()[StreamingProvider.TWITCH])
+
+            revocation.complete(true)
+            assertFalse(disconnect.await())
+            runCurrent()
+            assertEquals(sessionList, vm.destinationRepository.destinations.value)
+
+            vm.preparationFailed("Stopped", isError = false)
+            runCurrent()
+            val enabled = vm.destinationRepository.getEnabledDestinations().map { it.type }.toSet()
+            assertEquals(
+                setOf(DestinationType.RTMP_MANUAL, DestinationType.YOUTUBE_OAUTH, DestinationType.TWITCH_OAUTH),
+                enabled,
+            )
+
+            val restarted = StreamViewModel(providerSettings = store)
+            restarted.restoreDestinations(listOf(manual)) { setOf(StreamingProvider.YOUTUBE, StreamingProvider.TWITCH) }
+            assertEquals(enabled, restarted.destinationRepository.getEnabledDestinations().map { it.type }.toSet())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
     // --- Streaming Validation ---
 
     @Test
@@ -483,8 +599,18 @@ class StreamViewModelTest {
         assertTrue(vm.enabledStreamEndpoints().isEmpty())
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun preparingSession_rejectsDestinationAndSettingsChanges() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            preparingSessionRejectsChanges()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    private suspend fun preparingSessionRejectsChanges() {
         val vm = StreamViewModel()
         vm.addDestination("Primary", "rtmps://example.com/live", "key")
         val destination = vm.destinationRepository.destinations.value.single()
