@@ -62,6 +62,14 @@ class StreamViewModel(
     private var statusBeforeSwitchSaveError: String? = null
     /** Connections completed during a session, shown once the session no longer locks the list. */
     private val connectionsAfterSession = mutableSetOf<StreamingProvider>()
+    /** Latest authorization of each provider; earlier ones are stale. Changed only on the main thread. */
+    private val connectionGenerations = mutableMapOf<StreamingProvider, Long>()
+    /**
+     * Authorizations that replaced an account being disconnected and have not added their
+     * destination yet, keyed by provider. Cleared once the destination is added or the user sets
+     * the switch, so a late result never overrides a newer choice.
+     */
+    private val pendingReplacements = mutableMapOf<StreamingProvider, Long>()
     private var connectionsAfterSessionJob: Job? = null
     private val destinationNotices = Channel<String>(Channel.BUFFERED)
     val destinationMessages = destinationNotices.receiveAsFlow()
@@ -193,6 +201,7 @@ class StreamViewModel(
                 val current = destinationRepository.getById(id) ?: return@withLock
                 // The user's choice supersedes a connection still waiting for the session to end.
                 connectionsAfterSession -= provider
+                pendingReplacements -= provider
                 val enabled = !current.enabled
                 val saveError = switchSaveError(provider)
                 try {
@@ -237,25 +246,50 @@ class StreamViewModel(
     }
 
     /**
+     * Records an authorization of [provider] at the moment its account is stored, before any
+     * follow-up lookup. An authorization stored while an earlier account is being disconnected
+     * replaces that account, so it starts on even if its lookup finishes after the disconnection.
+     * Call on the main thread, without suspending between storing the account and this call.
+     */
+    fun beginProviderConnection(provider: StreamingProvider): ProviderConnection {
+        val generation = (connectionGenerations[provider] ?: 0L) + 1
+        connectionGenerations[provider] = generation
+        if (provider in disconnectingProviders || provider in pendingReplacements) {
+            pendingReplacements[provider] = generation
+        }
+        return ProviderConnection(provider, generation)
+    }
+
+    /** False once a newer authorization of the same provider has begun. */
+    fun isCurrentConnection(connection: ProviderConnection): Boolean =
+        connectionGenerations[connection.provider] == connection.generation
+
+    /**
      * Adds the destination of a newly connected provider account, switched on like any fresh
      * connection. A choice left by an earlier account of the provider is overwritten rather than
-     * inherited, including for an account that replaces one being disconnected.
+     * inherited, including for an account that replaces one being disconnected, as recorded by
+     * [beginProviderConnection] for [connection], unless the user has set the switch since.
      *
-     * When the provider is already connected and not being disconnected, its switch is left as the
-     * user set it: a second authorization that completes later must not undo a newer choice.
-     * During a session the choice is saved, the session keeps its destination list, and the new
-     * connection is shown once the session ends. Returns false when [isCurrentAccount] reports that
-     * the account was removed while this call waited, so the caller does not report a connection
-     * that no longer exists.
+     * When the provider is already connected and not being replaced, its switch is left as the
+     * user set it: a second authorization that completes later must not undo a newer choice. A
+     * [connection] superseded by a newer authorization changes nothing; the newer one completes
+     * the connection. During a session the choice is saved, the session keeps its destination
+     * list, and the new connection is shown once the session ends. Returns false when
+     * [isCurrentAccount] reports that the account was removed while this call waited, so the
+     * caller does not report a connection that no longer exists.
      */
     suspend fun addProviderDestination(
         provider: StreamingProvider,
+        connection: ProviderConnection? = null,
         isCurrentAccount: () -> Boolean = { true },
     ): Boolean = providerPreferenceLock.withLock {
         if (!isCurrentAccount()) return@withLock false
+        if (connection != null && !isCurrentConnection(connection)) return@withLock true
+        val replacesAccount = connection != null && pendingReplacements[provider] == connection.generation
+        if (connection != null) pendingReplacements -= provider
         val connected = destinationRepository.destinations.value.any { providerOf(it.type) == provider } ||
             provider in connectionsAfterSession
-        if (connected && provider !in disconnectingProviders) return@withLock true
+        if (connected && provider !in disconnectingProviders && !replacesAccount) return@withLock true
         try {
             providerSettings?.setEnabled(provider, true)
         } catch (_: IOException) {
@@ -338,6 +372,7 @@ class StreamViewModel(
                 }
                 forgetAccount()
                 connectionsAfterSession -= provider
+                pendingReplacements -= provider
                 destinationRepository.removeProviderDestination(provider)
                 if (clearDisconnectedChoice(provider)) {
                     destinationNotices.trySend("Disconnected from ${provider.displayName}")
@@ -771,3 +806,9 @@ class StreamViewModel(
         val LOGGER: Logger = Logger.getLogger(StreamViewModel::class.java.name)
     }
 }
+
+/** One authorization of a provider account, created by [StreamViewModel.beginProviderConnection]. */
+class ProviderConnection internal constructor(
+    val provider: StreamingProvider,
+    internal val generation: Long,
+)

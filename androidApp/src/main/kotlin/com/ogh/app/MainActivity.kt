@@ -286,6 +286,8 @@ class MainActivity : ComponentActivity() {
                 intent = result.data!!,
                 provider = provider,
                 onSuccess = { account ->
+                    // The account was stored just before this callback; record it before the lookup.
+                    val connection = viewModel.beginProviderConnection(provider)
                     lifecycleScope.launch {
                         val resolvedAccount = if (provider == StreamingProvider.YOUTUBE) {
                             val channelResult = runCatching {
@@ -293,6 +295,13 @@ class MainActivity : ComponentActivity() {
                                     youTubeApiClient.getCurrentChannel(account.accessToken)
                                 }
                                 account.copy(userName = channel.title, channelId = channel.id)
+                            }
+                            // A newer authorization or a disconnection took over the stored account
+                            // during the lookup; this result must not overwrite or remove it.
+                            if (!viewModel.isCurrentConnection(connection) ||
+                                tokenManager.getAccount(provider) != account
+                            ) {
+                                return@launch
                             }
                             if (channelResult.isFailure) {
                                 withContext(Dispatchers.IO) {
@@ -302,7 +311,12 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                 }
-                                oauthManager.disconnect(provider)
+                                // Keep an account that replaced this one during revocation.
+                                if (viewModel.isCurrentConnection(connection) &&
+                                    tokenManager.getAccount(provider) == account
+                                ) {
+                                    oauthManager.disconnect(provider)
+                                }
                                 Toast.makeText(
                                     this@MainActivity,
                                     channelResult.exceptionOrNull()?.message
@@ -324,7 +338,7 @@ class MainActivity : ComponentActivity() {
                             ).show()
                             return@launch
                         }
-                        val connected = viewModel.addProviderDestination(provider) {
+                        val connected = viewModel.addProviderDestination(provider, connection) {
                             tokenManager.getAccount(provider) == resolvedAccount
                         }
                         Toast.makeText(
@@ -853,7 +867,8 @@ class MainActivity : ComponentActivity() {
                 if (!tokenManager.saveAccount(account)) {
                     error("Secure token storage is unavailable")
                 }
-                val connected = viewModel.addProviderDestination(StreamingProvider.TWITCH) {
+                val connection = viewModel.beginProviderConnection(StreamingProvider.TWITCH)
+                val connected = viewModel.addProviderDestination(StreamingProvider.TWITCH, connection) {
                     tokenManager.getAccount(StreamingProvider.TWITCH) == account
                 }
                 Toast.makeText(

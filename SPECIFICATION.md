@@ -181,7 +181,10 @@ switch writes leave the switch unchanged and display an error until a switch
 is saved, which also clears a preference read error. The saved choice stays in place during revocation. Revocation
 holds up Go Live only while that provider's destination is enabled. If a new
 connection replaces the account during revocation, the new account keeps its
-credentials and destination. Successful disconnection removes the account and
+credentials and destination, and its switch starts on even when its YouTube
+channel lookup finishes after revocation, unless the user sets the switch
+first. A lookup result superseded by a newer authorization or a disconnection
+is discarded without saving or removing the stored account. Successful disconnection removes the account and
 destination before clearing the switch. Google's `invalid_token` answer counts
 as revoked. If cleanup fails, Ogh warns the user and retries on startup for
 confirmed disconnected accounts.
