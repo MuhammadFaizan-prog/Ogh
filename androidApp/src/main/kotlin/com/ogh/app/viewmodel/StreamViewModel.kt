@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.pedro.common.ConnectChecker
 import com.ogh.app.ScreenCaptureService
 import com.ogh.app.data.AppSettingsStore
+import com.ogh.app.data.ProviderChoice
 import com.ogh.app.data.ProviderDestinationSettings
 import com.ogh.shared.data.DestinationRepository
 import com.ogh.shared.domain.AppSettings
@@ -60,23 +61,15 @@ class StreamViewModel(
     private val disconnectingProviders = mutableSetOf<StreamingProvider>()
     private var destinationsRestored = false
     private var statusBeforeSwitchSaveError: String? = null
+    /** Reads the sign-in of each provider's stored account, or null; set by [attachAccounts]. */
+    private var storedSignIn: (StreamingProvider) -> String? = { null }
+    /** The sign-in each provider destination row belongs to. */
+    private val shownSignIns = mutableMapOf<StreamingProvider, String>()
     /**
-     * Connections completed during a session, shown once the session no longer locks the list if
-     * their account is still stored, as reported by the check kept with each one.
+     * Sign-ins connected during a session, shown once the session no longer locks the list if
+     * they are still the stored account. A later sign-in of the same provider replaces the entry.
      */
-    private val connectionsAfterSession = mutableMapOf<StreamingProvider, () -> Boolean>()
-    /** Latest authorization of each provider; earlier ones are stale. Changed only on the main thread. */
-    private val connectionGenerations = mutableMapOf<StreamingProvider, Long>()
-    /**
-     * Authorizations that replaced an account being disconnected and have not added their
-     * destination yet, keyed by provider. Cleared once the destination is added or the user sets
-     * the switch, so a late result never overrides a newer choice.
-     */
-    private val pendingReplacements = mutableMapOf<StreamingProvider, Long>()
-    /** Latest authorization of each provider whose account was revoked; it and earlier ones are retired. */
-    private val revokedConnections = mutableMapOf<StreamingProvider, Long>()
-    /** Providers whose saved switch [prepareProviderSignIn] cleared while their account was being disconnected. */
-    private val choicesClearedDuringDisconnect = mutableSetOf<StreamingProvider>()
+    private val connectionsAfterSession = mutableMapOf<StreamingProvider, String>()
     private var connectionsAfterSessionJob: Job? = null
     private val destinationNotices = Channel<String>(Channel.BUFFERED)
     val destinationMessages = destinationNotices.receiveAsFlow()
@@ -206,13 +199,14 @@ class StreamViewModel(
                 // The account is being revoked; its destination is about to be removed.
                 if (provider in disconnectingProviders) return@withLock
                 val current = destinationRepository.getById(id) ?: return@withLock
+                // The switch applies to the account that would go live now, so it is saved for
+                // that sign-in and the row belongs to it from here on.
+                val signInId = storedSignIn(provider) ?: return@withLock
                 val enabled = !current.enabled
                 val saveError = switchSaveError(provider)
                 try {
-                    store.setEnabled(provider, enabled)
-                    // Only a saved choice supersedes a connection still waiting for its destination.
-                    connectionsAfterSession -= provider
-                    pendingReplacements -= provider
+                    store.setEnabled(provider, signInId, enabled)
+                    shownSignIns[provider] = signInId
                     destinationRepository.updateDestination(current.copy(enabled = enabled))
                     // A saved switch supersedes its own save error and the restore-time read error.
                     if (_statusMessage.value == saveError || _statusMessage.value == PROVIDER_LOAD_ERROR) {
@@ -231,138 +225,116 @@ class StreamViewModel(
         }
     }
 
-    /** Restores connected accounts without defaulting to on if preferences cannot be read. */
+    /**
+     * Sets where the stored provider accounts are read from. [signInOf] returns the
+     * [com.ogh.shared.domain.ProviderAccount.signInId] of the account stored for a provider, or
+     * null when none is. Every check of which account is stored reads it at that moment, so call
+     * this again whenever the account store is recreated, before using it.
+     */
+    fun attachAccounts(signInOf: (StreamingProvider) -> String?) {
+        storedSignIn = signInOf
+    }
+
+    /**
+     * Restores connected accounts without defaulting to on if preferences cannot be read.
+     *
+     * A saved switch applies only to the sign-in it was saved for. A stored account without one,
+     * such as a new sign-in that replaced an account whose switch was off, starts on.
+     */
     suspend fun restoreDestinations(
         manual: List<Destination>,
         accountsLoadedSuccessfully: Boolean = true,
-        connectedProviders: () -> Set<StreamingProvider>,
     ) = providerPreferenceLock.withLock {
         // Activity recreation during a session keeps the list the session started with.
         if (destinationsRestored && _streamState.value.locksConfiguration) return@withLock
-        val states = loadProviderDestinationStates()
-        val connected = connectedProviders()
+        val choices = loadProviderChoices()
+        val connected = StreamingProvider.entries.mapNotNull { provider ->
+            storedSignIn(provider)?.let { provider to it }
+        }.toMap()
         destinationRepository.restoreDestinations(
             manual,
-            connected.associateWith { states?.getOrDefault(it, true) == true },
+            connected.mapValues { (provider, signInId) ->
+                choices != null && choices[provider]?.takeIf { it.signInId == signInId }?.enabled ?: true
+            },
         )
+        shownSignIns.clear()
+        shownSignIns.putAll(connected)
         destinationsRestored = true
-        // Retry interrupted cleanup only when the account list is authoritative.
-        if (accountsLoadedSuccessfully && states != null) {
-            for (provider in states.keys - connected) clearDisconnectedChoice(provider)
+        // A switch saved for a sign-in that is no longer stored never applies again. Remove it
+        // only when the account list is authoritative.
+        if (accountsLoadedSuccessfully && choices != null) {
+            for ((provider, choice) in choices) {
+                when (connected[provider]) {
+                    choice.signInId -> Unit
+                    null -> clearDisconnectedChoice(provider)
+                    else -> clearReplacedChoice(provider)
+                }
+            }
         }
     }
 
     /**
-     * Clears the saved switch of [provider] just before a new sign-in stores its account, when no
-     * account is stored or the stored one is being disconnected. That switch belongs to an earlier
-     * account, so if the app stops before the new connection saves its own switch, the next launch
-     * starts the new account on instead of applying the earlier account's choice. A stored account
-     * that is not being disconnected keeps its switch.
-     */
-    suspend fun prepareProviderSignIn(
-        provider: StreamingProvider,
-        hasAccount: () -> Boolean,
-    ) = providerPreferenceLock.withLock {
-        val disconnecting = provider in disconnectingProviders
-        if (hasAccount() && !disconnecting) return@withLock
-        try {
-            providerSettings?.clearEnabled(provider)
-            if (disconnecting) choicesClearedDuringDisconnect += provider
-        } catch (_: IOException) {
-            // The connection saves its own switch once it completes; startup retries the cleanup
-            // if no account remains.
-            log(Subsystems.STREAMER, LogLevel.WARNING, "Could not clear the earlier ${provider.displayName} switch")
-        }
-    }
-
-    /**
-     * Records an authorization of [provider] at the moment its account is stored, before any
-     * follow-up lookup. An authorization stored while an earlier account is being disconnected
-     * replaces that account, so it starts on even if its lookup finishes after the disconnection.
-     * Call on the main thread, without suspending between storing the account and this call.
-     */
-    fun beginProviderConnection(provider: StreamingProvider): ProviderConnection {
-        val generation = (connectionGenerations[provider] ?: 0L) + 1
-        connectionGenerations[provider] = generation
-        if (provider in disconnectingProviders || provider in pendingReplacements) {
-            pendingReplacements[provider] = generation
-        }
-        return ProviderConnection(provider, generation)
-    }
-
-    /** False once a newer authorization of the same provider has begun. */
-    fun isCurrentConnection(connection: ProviderConnection): Boolean =
-        connectionGenerations[connection.provider] == connection.generation
-
-    /**
-     * Adds the destination of a newly connected provider account, switched on like any fresh
-     * connection. A choice left by an earlier account of the provider is overwritten rather than
-     * inherited, including for an account that replaces one being disconnected, as recorded by
-     * [beginProviderConnection] for [connection], unless the user has set the switch since.
+     * Adds the destination of the sign-in [signInId] of [provider] once its account is stored,
+     * switched on like any new sign-in; a switch saved for an earlier sign-in is not inherited.
+     * When the row already belongs to this sign-in, it is left as the user set it.
      *
-     * When the provider is already connected and not being replaced, its switch is left as the
-     * user set it: a second authorization that completes later must not undo a newer choice. A
-     * [connection] superseded by a newer authorization changes nothing; the newer one completes
-     * the connection. During a session the choice is saved, the session keeps its destination
-     * list, and the new connection is shown once the session ends. Returns false when
-     * [isCurrentAccount] reports that the account was removed while this call waited, so the
-     * caller does not report a connection that no longer exists.
+     * During a session the session keeps its destination list, and the connection is shown once
+     * the session ends if its sign-in is still stored then. Returns false when another sign-in
+     * replaced this one or its account was removed, so nothing was connected.
      */
     suspend fun addProviderDestination(
         provider: StreamingProvider,
-        connection: ProviderConnection? = null,
-        isCurrentAccount: () -> Boolean = { true },
+        signInId: String,
     ): Boolean = providerPreferenceLock.withLock {
-        if (!isCurrentAccount()) return@withLock false
-        // An authorization whose account was revoked while its lookup ran is not connected.
-        if (connection != null && connection.generation <= (revokedConnections[provider] ?: 0L)) {
-            return@withLock false
-        }
-        if (connection != null && !isCurrentConnection(connection)) return@withLock true
-        val replacesAccount = connection != null && pendingReplacements[provider] == connection.generation
-        if (connection != null) pendingReplacements -= provider
-        val connected = destinationRepository.destinations.value.any { providerOf(it.type) == provider } ||
-            provider in connectionsAfterSession
-        if (connected && provider !in disconnectingProviders && !replacesAccount) return@withLock true
-        try {
-            providerSettings?.setEnabled(provider, true)
-        } catch (_: IOException) {
-            destinationError(
-                "Connected to ${provider.displayName}, but could not save its switch. " +
-                    "It may be off after the app restarts.",
-            )
-        }
-        // The save suspends without guarding the account store, so the account may have been
-        // removed or replaced meanwhile.
-        if (!isCurrentAccount()) return@withLock false
-        if (connection != null && !isCurrentConnection(connection)) return@withLock true
+        if (storedSignIn(provider) != signInId) return@withLock false
         if (_streamState.value.locksConfiguration) {
-            showWhenSessionEnds(provider, isCurrentAccount)
+            showWhenSessionEnds(provider, signInId)
         } else {
-            showConnectedProvider(provider)
+            showConnectedProvider(provider, signInId)
         }
         true
     }
 
-    private fun showConnectedProvider(provider: StreamingProvider) {
-        destinationRepository.addProviderDestination(provider, enabled = true)
-        destinationRepository.destinations.value.firstOrNull { providerOf(it.type) == provider }?.let { existing ->
-            if (!existing.enabled) destinationRepository.updateDestination(existing.copy(enabled = true))
+    /**
+     * Removes the stored account of a sign-in that could not finish connecting, such as one whose
+     * YouTube channel lookup failed, together with any connection of [provider] still waiting for
+     * the session to end. Does nothing and returns false when another sign-in replaced it.
+     */
+    suspend fun abandonProviderSignIn(
+        provider: StreamingProvider,
+        signInId: String,
+        forgetAccount: () -> Unit,
+    ): Boolean = providerPreferenceLock.withLock {
+        if (storedSignIn(provider) != signInId) return@withLock false
+        forgetAccount()
+        connectionsAfterSession -= provider
+        true
+    }
+
+    /** Called with the preference lock held. */
+    private fun showConnectedProvider(provider: StreamingProvider, signInId: String) {
+        val existing = destinationRepository.destinations.value.firstOrNull { providerOf(it.type) == provider }
+        if (existing != null && shownSignIns[provider] == signInId) return
+        shownSignIns[provider] = signInId
+        if (existing == null) {
+            destinationRepository.addProviderDestination(provider, enabled = true)
+        } else if (!existing.enabled) {
+            destinationRepository.updateDestination(existing.copy(enabled = true))
         }
     }
 
     /** Called with the preference lock held. */
-    private fun showWhenSessionEnds(provider: StreamingProvider, isCurrentAccount: () -> Boolean) {
-        connectionsAfterSession[provider] = isCurrentAccount
+    private fun showWhenSessionEnds(provider: StreamingProvider, signInId: String) {
+        connectionsAfterSession[provider] = signInId
         if (connectionsAfterSessionJob != null) return
         connectionsAfterSessionJob = viewModelScope.launch {
             do {
                 _streamState.first { !it.locksConfiguration }
                 val shown = providerPreferenceLock.withLock {
                     if (_streamState.value.locksConfiguration) return@withLock false
-                    // An account removed during the session must not get a destination afterwards.
-                    for ((provider, isCurrentAccount) in connectionsAfterSession) {
-                        if (isCurrentAccount()) showConnectedProvider(provider)
+                    // A sign-in replaced or removed during the session gets no destination.
+                    for ((queued, queuedSignIn) in connectionsAfterSession) {
+                        if (storedSignIn(queued) == queuedSignIn) showConnectedProvider(queued, queuedSignIn)
                     }
                     connectionsAfterSession.clear()
                     connectionsAfterSessionJob = null
@@ -373,18 +345,18 @@ class StreamViewModel(
     }
 
     /**
-     * Revokes a provider account, then removes its destination and saved choice.
+     * Revokes the sign-in [signInId] of [provider], then removes its account, destination and
+     * saved switch.
      *
      * The preference lock is not held during [revoke], so a slow revocation never blocks Go Live
-     * for other destinations or switch changes for other providers. The saved choice is kept until
-     * revocation succeeds, including on cancellation or process death. [ownsAccount] is checked
-     * after revocation: when a new connection has replaced the account meanwhile, the replacement
-     * keeps its credentials and destination.
+     * for other destinations or switch changes for other providers. The saved switch is never
+     * changed before revocation succeeds, so cancellation or process death keeps it. When another
+     * sign-in replaced the account meanwhile, the replacement keeps its credentials and destination.
      */
     suspend fun removeProviderDestination(
         provider: StreamingProvider,
+        signInId: String,
         revoke: suspend () -> Boolean = { true },
-        ownsAccount: () -> Boolean = { true },
         forgetAccount: () -> Unit = {},
     ): Boolean {
         val started = providerPreferenceLock.withLock {
@@ -402,15 +374,11 @@ class StreamViewModel(
         }
         if (!started) return false
         try {
-            if (!revoke()) {
-                providerPreferenceLock.withLock {
-                    restoreChoiceClearedDuringDisconnect(provider, ownsAccount)
-                }
-                return false
-            }
+            if (!revoke()) return false
             return providerPreferenceLock.withLock {
                 // Nothing may suspend between the ownership check and the deletion below.
-                if (!ownsAccount()) {
+                val stored = storedSignIn(provider)
+                if (stored != null && stored != signInId) {
                     destinationNotices.trySend(
                         "${provider.displayName} was connected again during disconnection. The new connection was kept.",
                     )
@@ -418,8 +386,7 @@ class StreamViewModel(
                 }
                 forgetAccount()
                 connectionsAfterSession -= provider
-                pendingReplacements -= provider
-                revokedConnections[provider] = connectionGenerations[provider] ?: 0L
+                shownSignIns -= provider
                 destinationRepository.removeProviderDestination(provider)
                 if (clearDisconnectedChoice(provider)) {
                     destinationNotices.trySend("Disconnected from ${provider.displayName}")
@@ -428,24 +395,6 @@ class StreamViewModel(
             }
         } finally {
             disconnectingProviders -= provider
-            choicesClearedDuringDisconnect -= provider
-        }
-    }
-
-    /**
-     * Called with the preference lock held after a failed revocation. When a sign-in cleared the
-     * switch of the account that stays connected, saves the switch it still shows again.
-     */
-    private suspend fun restoreChoiceClearedDuringDisconnect(
-        provider: StreamingProvider,
-        ownsAccount: () -> Boolean,
-    ) {
-        if (provider !in choicesClearedDuringDisconnect || !ownsAccount()) return
-        val row = destinationRepository.destinations.value.firstOrNull { providerOf(it.type) == provider } ?: return
-        try {
-            providerSettings?.setEnabled(provider, row.enabled)
-        } catch (_: IOException) {
-            destinationError(switchSaveError(provider))
         }
     }
 
@@ -458,7 +407,16 @@ class StreamViewModel(
             false
         }
 
-    private suspend fun loadProviderDestinationStates(): Map<StreamingProvider, Boolean>? =
+    /** Removes a switch saved for a replaced sign-in. It never applies, so a failure is only logged. */
+    private suspend fun clearReplacedChoice(provider: StreamingProvider) {
+        try {
+            providerSettings?.clearEnabled(provider)
+        } catch (_: IOException) {
+            log(Subsystems.STREAMER, LogLevel.WARNING, "Could not clear an earlier ${provider.displayName} switch")
+        }
+    }
+
+    private suspend fun loadProviderChoices(): Map<StreamingProvider, ProviderChoice>? =
         try {
             providerSettings?.loadEnabled() ?: emptyMap()
         } catch (_: IOException) {
@@ -871,9 +829,3 @@ class StreamViewModel(
         val LOGGER: Logger = Logger.getLogger(StreamViewModel::class.java.name)
     }
 }
-
-/** One authorization of a provider account, created by [StreamViewModel.beginProviderConnection]. */
-class ProviderConnection internal constructor(
-    val provider: StreamingProvider,
-    internal val generation: Long,
-)

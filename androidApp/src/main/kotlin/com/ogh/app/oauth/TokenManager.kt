@@ -18,6 +18,7 @@ class TokenManager(context: Context) {
 
     companion object {
         private const val TAG = "TokenManager"
+        private const val LEGACY_SIGN_IN_ID = "legacy"
     }
 
     private val storage = runCatching { AndroidKeystoreTokenStorage(context) }
@@ -44,6 +45,9 @@ class TokenManager(context: Context) {
             secureStorage.write("${key}_expires_at", account.expiresAtMs.toString())
             secureStorage.write("${key}_user_name", account.userName)
             secureStorage.write("${key}_channel_id", account.channelId)
+            // Written last: an interrupted save keeps the earlier sign-in's switch, which can only
+            // leave the destination off.
+            secureStorage.write("${key}_sign_in_id", account.signInId)
         }.onFailure {
             Log.e(TAG, "Failed to store ${account.provider.displayName} account securely", it)
         }.isSuccess
@@ -69,6 +73,7 @@ class TokenManager(context: Context) {
             "${key}_expires_at",
             "${key}_user_name",
             "${key}_channel_id",
+            "${key}_sign_in_id",
         )
 
         val updated = _accounts.value.toMutableMap()
@@ -93,6 +98,9 @@ class TokenManager(context: Context) {
                     expiresAtMs = secureStorage.read("${key}_expires_at")?.toLongOrNull() ?: 0,
                     userName = secureStorage.read("${key}_user_name").orEmpty(),
                     channelId = secureStorage.read("${key}_channel_id").orEmpty(),
+                    // Accounts stored before sign-in IDs existed share one fixed ID; every new
+                    // sign-in gets a random one, so it never matches.
+                    signInId = secureStorage.read("${key}_sign_in_id") ?: LEGACY_SIGN_IN_ID,
                 )
             }.onFailure {
                 accountsLoadedSuccessfully = false

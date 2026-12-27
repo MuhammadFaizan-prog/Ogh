@@ -169,31 +169,29 @@ the color dot in the Destinations list, where it fades while the destination is
 disabled, and in the Preview destination strip. A provider is either
 disconnected, in a connection operation, or connected with its locally retained
 account label.
-Connecting creates exactly one provider-managed destination. Its switch starts
-on, replacing any choice left by an earlier account of that provider. An
-authorization that completes while the provider is already connected leaves
-its switch as the user set it. A connection completed during a session saves
-its choice and appears once the session ends if its account is still stored. Ogh
-stores the YouTube and Twitch choices independently and restores them after
-app restart; activity recreation during a session keeps the session's list.
-If those preferences cannot be read, provider destinations stay off. Failed
-switch writes leave the switch unchanged and display an error until a switch
-is saved, which also clears a preference read error. The saved choice stays in place during revocation. Revocation
-holds up Go Live only while that provider's destination is enabled. If a new
-connection replaces the account during revocation, the new account keeps its
-credentials and destination, and its switch starts on even when its YouTube
-channel lookup finishes after revocation, unless the user sets the switch
-first. A lookup result superseded by a newer authorization or a disconnection
-is discarded without saving or removing the stored account. Disconnection
-compares the sign-in itself, so filling in the channel details or refreshing
-the token is not a replacement, and a lookup for a revoked sign-in adds no
-destination. A new sign-in clears a switch left by an earlier account before
-storing its credentials, so a reconnect interrupted by process death starts on
-after restart; if the revocation it overlapped fails, the remaining account's
-switch is saved again. Successful disconnection removes the account and
+Connecting creates exactly one provider-managed destination. Each sign-in has
+its own random identifier, kept with the encrypted account record and unchanged
+by filling in channel details or refreshing tokens. A saved switch records the
+sign-in it was set for and applies only to that sign-in, so a new sign-in
+starts on and never inherits an earlier account's choice, while a stored
+account keeps its own choice until it is disconnected. A switch change applies
+to the account stored at that moment. A connection completed during a session
+appears once the session ends if its sign-in is still the stored account; a
+later sign-in of the same provider replaces it. Ogh stores the YouTube and
+Twitch choices independently and restores them after app restart; activity
+recreation during a session keeps the session's list. If those preferences
+cannot be read, provider destinations stay off. Failed switch writes leave the
+switch unchanged and display an error until a switch is saved, which also
+clears a preference read error. Nothing changes the saved choice during
+revocation. Revocation holds up Go Live only while that provider's destination
+is enabled. If a new sign-in replaces the account during revocation, the new
+account keeps its credentials and destination. A YouTube channel lookup whose
+sign-in was replaced or disconnected meanwhile is discarded without saving or
+removing the stored account. Successful disconnection removes the account and
 destination before clearing the switch. Google's `invalid_token` answer counts
 as revoked. If cleanup fails, Ogh warns the user and retries on startup for
-confirmed disconnected accounts.
+confirmed disconnected accounts; a choice saved for a replaced sign-in is also
+removed on startup.
 
 Provider destinations store no ingest key. Their `DestinationType` is
 `YOUTUBE_OAUTH` or `TWITCH_OAUTH`, and their endpoint is resolved in memory for
