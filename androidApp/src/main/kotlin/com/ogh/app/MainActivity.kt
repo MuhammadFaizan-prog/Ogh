@@ -281,83 +281,88 @@ class MainActivity : ComponentActivity() {
         val provider = pendingOAuthProvider ?: return@registerForActivityResult
         pendingOAuthProvider = null
 
-        if (result.data != null) {
-            oauthManager.handleAuthResponse(
-                intent = result.data!!,
-                provider = provider,
-                onSuccess = { account ->
-                    // The account was stored just before this callback; record it before the lookup.
-                    val connection = viewModel.beginProviderConnection(provider)
-                    lifecycleScope.launch {
-                        val resolvedAccount = if (provider == StreamingProvider.YOUTUBE) {
-                            val channelResult = runCatching {
-                                val channel = withContext(Dispatchers.IO) {
-                                    youTubeApiClient.getCurrentChannel(account.accessToken)
-                                }
-                                account.copy(userName = channel.title, channelId = channel.id)
-                            }
-                            // A newer authorization or a disconnection took over the stored account
-                            // during the lookup; this result must not overwrite or remove it.
-                            if (!viewModel.isCurrentConnection(connection) ||
-                                tokenManager.getAccount(provider) != account
-                            ) {
-                                return@launch
-                            }
-                            if (channelResult.isFailure) {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        googleTokenRevoker.revoke(
-                                            account.refreshToken ?: account.accessToken,
-                                        )
+        val data = result.data
+        if (data != null) {
+            lifecycleScope.launch {
+                // Retire an earlier account's switch before the new account can be stored.
+                viewModel.prepareProviderSignIn(provider) { tokenManager.getAccount(provider) != null }
+                oauthManager.handleAuthResponse(
+                    intent = data,
+                    provider = provider,
+                    onSuccess = { account ->
+                        // The account was stored just before this callback; record it before the lookup.
+                        val connection = viewModel.beginProviderConnection(provider)
+                        lifecycleScope.launch {
+                            val resolvedAccount = if (provider == StreamingProvider.YOUTUBE) {
+                                val channelResult = runCatching {
+                                    val channel = withContext(Dispatchers.IO) {
+                                        youTubeApiClient.getCurrentChannel(account.accessToken)
                                     }
+                                    account.copy(userName = channel.title, channelId = channel.id)
                                 }
-                                // Keep an account that replaced this one during revocation.
-                                if (viewModel.isCurrentConnection(connection) &&
-                                    tokenManager.getAccount(provider) == account
+                                // A newer authorization or a disconnection took over the stored account
+                                // during the lookup; this result must not overwrite or remove it.
+                                if (!viewModel.isCurrentConnection(connection) ||
+                                    tokenManager.getAccount(provider) != account
                                 ) {
-                                    oauthManager.disconnect(provider)
+                                    return@launch
                                 }
+                                if (channelResult.isFailure) {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            googleTokenRevoker.revoke(
+                                                account.refreshToken ?: account.accessToken,
+                                            )
+                                        }
+                                    }
+                                    // Keep an account that replaced this one during revocation.
+                                    if (viewModel.isCurrentConnection(connection) &&
+                                        tokenManager.getAccount(provider) == account
+                                    ) {
+                                        oauthManager.disconnect(provider)
+                                    }
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        channelResult.exceptionOrNull()?.message
+                                            ?: "Could not load the YouTube channel",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                    return@launch
+                                }
+                                channelResult.getOrThrow()
+                            } else {
+                                account
+                            }
+                            if (resolvedAccount != account && !tokenManager.saveAccount(resolvedAccount)) {
+                                oauthManager.disconnect(provider)
                                 Toast.makeText(
                                     this@MainActivity,
-                                    channelResult.exceptionOrNull()?.message
-                                        ?: "Could not load the YouTube channel",
+                                    "Secure account storage is unavailable",
                                     Toast.LENGTH_LONG,
                                 ).show()
                                 return@launch
                             }
-                            channelResult.getOrThrow()
-                        } else {
-                            account
-                        }
-                        if (resolvedAccount != account && !tokenManager.saveAccount(resolvedAccount)) {
-                            oauthManager.disconnect(provider)
+                            val connected = viewModel.addProviderDestination(provider, connection) {
+                                resolvedAccount.isSameSignIn(tokenManager.getAccount(provider))
+                            }
                             Toast.makeText(
                                 this@MainActivity,
-                                "Secure account storage is unavailable",
-                                Toast.LENGTH_LONG,
+                                if (connected) {
+                                    "Connected to ${provider.displayName}"
+                                } else {
+                                    "${provider.displayName} was disconnected while connecting. Connect again."
+                                },
+                                Toast.LENGTH_SHORT,
                             ).show()
-                            return@launch
                         }
-                        val connected = viewModel.addProviderDestination(provider, connection) {
-                            tokenManager.getAccount(provider) == resolvedAccount
+                    },
+                    onError = { error ->
+                        runOnUiThread {
+                            Toast.makeText(this@MainActivity, "Auth failed: $error", Toast.LENGTH_LONG).show()
                         }
-                        Toast.makeText(
-                            this@MainActivity,
-                            if (connected) {
-                                "Connected to ${provider.displayName}"
-                            } else {
-                                "${provider.displayName} was disconnected while connecting. Connect again."
-                            },
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                },
-                onError = { error ->
-                    runOnUiThread {
-                        Toast.makeText(this, "Auth failed: $error", Toast.LENGTH_LONG).show()
-                    }
-                },
-            )
+                    },
+                )
+            }
         } else {
             Toast.makeText(this, "Authentication cancelled", Toast.LENGTH_SHORT).show()
         }
@@ -864,12 +869,16 @@ class MainActivity : ComponentActivity() {
                 val account = withContext(Dispatchers.IO) {
                     twitchAuthClient.awaitAccount(clientId, authorization)
                 }
+                // Retire an earlier account's switch before the new account is stored.
+                viewModel.prepareProviderSignIn(StreamingProvider.TWITCH) {
+                    tokenManager.getAccount(StreamingProvider.TWITCH) != null
+                }
                 if (!tokenManager.saveAccount(account)) {
                     error("Secure token storage is unavailable")
                 }
                 val connection = viewModel.beginProviderConnection(StreamingProvider.TWITCH)
                 val connected = viewModel.addProviderDestination(StreamingProvider.TWITCH, connection) {
-                    tokenManager.getAccount(StreamingProvider.TWITCH) == account
+                    account.isSameSignIn(tokenManager.getAccount(StreamingProvider.TWITCH))
                 }
                 Toast.makeText(
                     this@MainActivity,
@@ -892,8 +901,9 @@ class MainActivity : ComponentActivity() {
             viewModel.removeProviderDestination(
                 provider,
                 revoke = { revokeProviderAccess(provider, account) },
-                // A connection completed during revocation owns the stored account now.
-                ownsAccount = { tokenManager.getAccount(provider) == account },
+                // A connection completed during revocation owns the stored account now. Filling in
+                // the channel details or refreshing the token keeps the same sign-in.
+                ownsAccount = { account.isSameSignIn(tokenManager.getAccount(provider)) },
                 forgetAccount = { oauthManager.disconnect(provider) },
             )
         }

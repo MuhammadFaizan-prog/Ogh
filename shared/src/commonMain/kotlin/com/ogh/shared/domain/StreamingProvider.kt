@@ -22,7 +22,17 @@ data class ProviderAccount(
     val expiresAtMs: Long,
     val userName: String = "",
     val channelId: String = "",
-)
+) {
+    /**
+     * True when [other] is the same sign-in as this account: the same provider and the same
+     * credential that revocation targets. Filling in the channel name and ID or refreshing the
+     * access token keeps the sign-in; a new authorization is a different one.
+     */
+    fun isSameSignIn(other: ProviderAccount?): Boolean =
+        other != null && provider == other.provider && signInCredential == other.signInCredential
+
+    private val signInCredential: String get() = refreshToken ?: accessToken
+}
 
 /**
  * Global stream metadata, applied to all connected platforms when going live.

@@ -7,6 +7,7 @@ import com.ogh.shared.domain.AppSettings
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.LatencyMode
 import com.ogh.shared.domain.PrivacyStatus
+import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.DestinationConnectionStatus
@@ -696,6 +697,208 @@ class StreamViewModelTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun providerReplacement_failedSwitchSaveKeepsPendingReplacement() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            store.setEnabled(StreamingProvider.YOUTUBE, false)
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE) }
+            var storedAccount = "old"
+            val revocation = CompletableDeferred<Boolean>()
+            val disconnect = async {
+                vm.removeProviderDestination(
+                    StreamingProvider.YOUTUBE,
+                    revoke = { revocation.await() },
+                    ownsAccount = { storedAccount == "old" },
+                )
+            }
+            runCurrent()
+            storedAccount = "new"
+            val replacement = vm.beginProviderConnection(StreamingProvider.YOUTUBE)
+            revocation.complete(true)
+            assertFalse(disconnect.await())
+            runCurrent()
+
+            // The user's attempt to switch the row on fails to save, so it never takes effect.
+            val youtube = vm.destinationRepository.destinations.value.single()
+            store.failWrites = true
+            vm.toggleDestination(youtube.id)
+            runCurrent()
+            assertFalse(vm.destinationRepository.getById(youtube.id)!!.enabled)
+
+            // The replacement's late lookup still starts it on once storage recovers.
+            store.failWrites = false
+            assertTrue(vm.addProviderDestination(StreamingProvider.YOUTUBE, replacement) { storedAccount == "new" })
+            assertTrue(vm.destinationRepository.getById(youtube.id)!!.enabled)
+            assertEquals(true, store.loadEnabled()[StreamingProvider.YOUTUBE])
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerConnection_deferredDuringSessionIsDroppedWhenItsAccountIsRemoved() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val vm = StreamViewModel(providerSettings = store)
+            vm.addDestination("Manual", "rtmps://example.com/live", "fake-key")
+            val manual = vm.destinationRepository.destinations.value.single()
+            vm.restoreDestinations(listOf(manual)) { emptySet() }
+            assertTrue(vm.beginPreparing())
+            val sessionList = vm.destinationRepository.destinations.value
+
+            var accountStored = true
+            val connection = vm.beginProviderConnection(StreamingProvider.YOUTUBE)
+            assertTrue(vm.addProviderDestination(StreamingProvider.YOUTUBE, connection) { accountStored })
+            assertEquals(sessionList, vm.destinationRepository.destinations.value)
+
+            // A failed later authorization removes the stored account before the session ends.
+            accountStored = false
+            vm.preparationFailed("Stopped", isError = false)
+            runCurrent()
+            assertEquals(listOf(manual), vm.destinationRepository.destinations.value)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerConnection_accountRemovedDuringSwitchSaveIsNotConnected() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { emptySet() }
+            var accountStored = true
+            val gate = CompletableDeferred<Unit>()
+            store.writeGate = gate
+            val connection = vm.beginProviderConnection(StreamingProvider.YOUTUBE)
+            val connect = async {
+                vm.addProviderDestination(StreamingProvider.YOUTUBE, connection) { accountStored }
+            }
+            runCurrent()
+
+            // The account is removed while the switch save is in progress.
+            accountStored = false
+            gate.complete(Unit)
+            assertFalse(connect.await())
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun providerAccount_sameSignInIgnoresChannelDetailsAndTokenRefresh() {
+        val account = ProviderAccount(StreamingProvider.YOUTUBE, "access", "refresh", 1L)
+        val enriched = account.copy(userName = "Channel", channelId = "UC123")
+        val refreshed = enriched.copy(accessToken = "access-2", expiresAtMs = 2L)
+        val replacement = account.copy(accessToken = "other-access", refreshToken = "other-refresh")
+
+        assertTrue(account.isSameSignIn(enriched))
+        assertTrue(account.isSameSignIn(refreshed))
+        assertFalse(account.isSameSignIn(replacement))
+        assertFalse(account.isSameSignIn(null))
+        assertFalse(account.isSameSignIn(account.copy(provider = StreamingProvider.TWITCH)))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerDisconnect_duringChannelLookupRetiresThatConnection() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { emptySet() }
+            // The account is stored and offered for disconnection before its channel lookup ends.
+            val connection = vm.beginProviderConnection(StreamingProvider.YOUTUBE)
+            var forgotten = false
+            assertTrue(
+                vm.removeProviderDestination(
+                    StreamingProvider.YOUTUBE,
+                    forgetAccount = { forgotten = true },
+                ),
+            )
+            assertTrue(forgotten)
+
+            // The revoked authorization's late lookup must not publish its destination.
+            assertFalse(vm.addProviderDestination(StreamingProvider.YOUTUBE, connection))
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+            assertNull(store.loadEnabled()[StreamingProvider.YOUTUBE])
+
+            // A later authorization connects normally.
+            val next = vm.beginProviderConnection(StreamingProvider.YOUTUBE)
+            assertTrue(vm.addProviderDestination(StreamingProvider.YOUTUBE, next))
+            assertTrue(vm.destinationRepository.destinations.value.single().enabled)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSignIn_interruptedReconnectStartsOnAfterRestart() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            // A failed clear left the disconnected account's switch off.
+            val store = FakeProviderSettings()
+            store.setEnabled(StreamingProvider.YOUTUBE, false)
+            store.setEnabled(StreamingProvider.TWITCH, false)
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList(), accountsLoadedSuccessfully = false) { setOf(StreamingProvider.TWITCH) }
+
+            // A new YouTube sign-in begins; the app stops after its account is stored.
+            vm.prepareProviderSignIn(StreamingProvider.YOUTUBE) { false }
+            // A connected Twitch account that is not being disconnected keeps its choice.
+            vm.prepareProviderSignIn(StreamingProvider.TWITCH) { true }
+
+            val restarted = StreamViewModel(providerSettings = store)
+            restarted.restoreDestinations(emptyList()) {
+                setOf(StreamingProvider.YOUTUBE, StreamingProvider.TWITCH)
+            }
+            val enabled = restarted.destinationRepository.destinations.value.associate { it.type to it.enabled }
+            assertEquals(true, enabled[DestinationType.YOUTUBE_OAUTH])
+            assertEquals(false, enabled[DestinationType.TWITCH_OAUTH])
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSignIn_duringFailedRevocationKeepsTheRemainingAccountsChoice() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            store.setEnabled(StreamingProvider.YOUTUBE, false)
+            val vm = StreamViewModel(providerSettings = store)
+            vm.restoreDestinations(emptyList()) { setOf(StreamingProvider.YOUTUBE) }
+            val revocation = CompletableDeferred<Boolean>()
+            val disconnect = async {
+                vm.removeProviderDestination(StreamingProvider.YOUTUBE, revoke = { revocation.await() })
+            }
+            runCurrent()
+
+            // A sign-in during revocation retires the account's switch before storing a new one.
+            vm.prepareProviderSignIn(StreamingProvider.YOUTUBE) { true }
+            assertNull(store.loadEnabled()[StreamingProvider.YOUTUBE])
+
+            // Revocation fails before the new account is stored, so the old account stays as set.
+            revocation.complete(false)
+            assertFalse(disconnect.await())
+            assertEquals(false, store.loadEnabled()[StreamingProvider.YOUTUBE])
+            assertFalse(vm.destinationRepository.destinations.value.single().enabled)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun preparingSession_rejectsDestinationAndSettingsChanges() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
@@ -729,7 +932,13 @@ class StreamViewModelTest {
                 destination.colorHex,
             ),
         )
-        assertFalse(vm.removeProviderDestination(StreamingProvider.YOUTUBE) { error("Must stay locked") })
+        assertFalse(
+            vm.removeProviderDestination(
+                StreamingProvider.YOUTUBE,
+                revoke = { error("Must stay locked") },
+                forgetAccount = { error("Must stay locked") },
+            ),
+        )
         assertEquals("Stop streaming to change setup.", vm.destinationMessages.first())
         vm.toggleDestination(destination.id)
         vm.removeDestination(destination.id)
@@ -983,6 +1192,8 @@ private class DelayedFirstSaveStore : AppSettingsStore {
 private class FakeProviderSettings(private val fail: Boolean = false) : ProviderDestinationSettings {
     var failWrites = false
     var failReads = false
+    /** When set, the next switch save waits for it before completing. */
+    var writeGate: CompletableDeferred<Unit>? = null
     private val enabled = mutableMapOf<StreamingProvider, Boolean>()
 
     override suspend fun loadEnabled(): Map<StreamingProvider, Boolean> {
@@ -991,6 +1202,10 @@ private class FakeProviderSettings(private val fail: Boolean = false) : Provider
     }
 
     override suspend fun setEnabled(provider: StreamingProvider, enabled: Boolean) {
+        writeGate?.let { gate ->
+            writeGate = null
+            gate.await()
+        }
         if (fail || failWrites) throw IOException("Test write error")
         this.enabled[provider] = enabled
     }

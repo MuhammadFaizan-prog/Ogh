@@ -173,7 +173,7 @@ Connecting creates exactly one provider-managed destination. Its switch starts
 on, replacing any choice left by an earlier account of that provider. An
 authorization that completes while the provider is already connected leaves
 its switch as the user set it. A connection completed during a session saves
-its choice and appears once the session ends. Ogh
+its choice and appears once the session ends if its account is still stored. Ogh
 stores the YouTube and Twitch choices independently and restores them after
 app restart; activity recreation during a session keeps the session's list.
 If those preferences cannot be read, provider destinations stay off. Failed
@@ -184,7 +184,13 @@ connection replaces the account during revocation, the new account keeps its
 credentials and destination, and its switch starts on even when its YouTube
 channel lookup finishes after revocation, unless the user sets the switch
 first. A lookup result superseded by a newer authorization or a disconnection
-is discarded without saving or removing the stored account. Successful disconnection removes the account and
+is discarded without saving or removing the stored account. Disconnection
+compares the sign-in itself, so filling in the channel details or refreshing
+the token is not a replacement, and a lookup for a revoked sign-in adds no
+destination. A new sign-in clears a switch left by an earlier account before
+storing its credentials, so a reconnect interrupted by process death starts on
+after restart; if the revocation it overlapped fails, the remaining account's
+switch is saved again. Successful disconnection removes the account and
 destination before clearing the switch. Google's `invalid_token` answer counts
 as revoked. If cleanup fails, Ogh warns the user and retries on startup for
 confirmed disconnected accounts.
