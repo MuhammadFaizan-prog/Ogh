@@ -236,7 +236,8 @@ class StreamViewModel(
     }
 
     /**
-     * Restores connected accounts without defaulting to on if preferences cannot be read.
+     * Restores connected accounts without defaulting to on if preferences cannot be read. Runs
+     * once per view model: on Activity recreation the list it already holds stays authoritative.
      *
      * A saved switch applies only to the sign-in it was saved for. A stored account without one,
      * such as a new sign-in that replaced an account whose switch was off, starts on.
@@ -245,8 +246,9 @@ class StreamViewModel(
         manual: List<Destination>,
         accountsLoadedSuccessfully: Boolean = true,
     ) = providerPreferenceLock.withLock {
-        // Activity recreation during a session keeps the list the session started with.
-        if (destinationsRestored && _streamState.value.locksConfiguration) return@withLock
+        // Activity recreation keeps the list, including any session's list, instead of rereading
+        // preferences that a transient read error could turn off.
+        if (destinationsRestored) return@withLock
         val choices = loadProviderChoices()
         val connected = StreamingProvider.entries.mapNotNull { provider ->
             storedSignIn(provider)?.let { provider to it }
@@ -295,22 +297,6 @@ class StreamViewModel(
         true
     }
 
-    /**
-     * Removes the stored account of a sign-in that could not finish connecting, such as one whose
-     * YouTube channel lookup failed, together with any connection of [provider] still waiting for
-     * the session to end. Does nothing and returns false when another sign-in replaced it.
-     */
-    suspend fun abandonProviderSignIn(
-        provider: StreamingProvider,
-        signInId: String,
-        forgetAccount: () -> Unit,
-    ): Boolean = providerPreferenceLock.withLock {
-        if (storedSignIn(provider) != signInId) return@withLock false
-        forgetAccount()
-        connectionsAfterSession -= provider
-        true
-    }
-
     /** Called with the preference lock held. */
     private fun showConnectedProvider(provider: StreamingProvider, signInId: String) {
         val existing = destinationRepository.destinations.value.firstOrNull { providerOf(it.type) == provider }
@@ -350,14 +336,16 @@ class StreamViewModel(
      *
      * The preference lock is not held during [revoke], so a slow revocation never blocks Go Live
      * for other destinations or switch changes for other providers. The saved switch is never
-     * changed before revocation succeeds, so cancellation or process death keeps it. When another
-     * sign-in replaced the account meanwhile, the replacement keeps its credentials and destination.
+     * changed before revocation succeeds, so cancellation or process death keeps it.
+     * [forgetAccount] removes the account only while [signInId] is still stored and returns
+     * whether it did; when another sign-in replaced the account meanwhile, the replacement keeps
+     * its credentials and destination.
      */
     suspend fun removeProviderDestination(
         provider: StreamingProvider,
         signInId: String,
         revoke: suspend () -> Boolean = { true },
-        forgetAccount: () -> Unit = {},
+        forgetAccount: suspend () -> Boolean = { true },
     ): Boolean {
         val started = providerPreferenceLock.withLock {
             when {
@@ -376,15 +364,17 @@ class StreamViewModel(
         try {
             if (!revoke()) return false
             return providerPreferenceLock.withLock {
-                // Nothing may suspend between the ownership check and the deletion below.
                 val stored = storedSignIn(provider)
-                if (stored != null && stored != signInId) {
+                if (stored != null && (stored != signInId || !forgetAccount())) {
                     destinationNotices.trySend(
-                        "${provider.displayName} was connected again during disconnection. The new connection was kept.",
+                        if (storedSignIn(provider) == signInId) {
+                            "Could not remove the ${provider.displayName} account. Try again."
+                        } else {
+                            "${provider.displayName} was connected again during disconnection. The new connection was kept."
+                        },
                     )
                     return@withLock false
                 }
-                forgetAccount()
                 connectionsAfterSession -= provider
                 shownSignIns -= provider
                 destinationRepository.removeProviderDestination(provider)

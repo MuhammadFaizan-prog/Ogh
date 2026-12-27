@@ -288,6 +288,8 @@ class MainActivity : ComponentActivity() {
                 provider = provider,
                 onSuccess = { account ->
                     lifecycleScope.launch {
+                        // YouTube is stored only once its channel is known, so a failed lookup
+                        // leaves any earlier account, its destination and its switch untouched.
                         val resolvedAccount = if (provider == StreamingProvider.YOUTUBE) {
                             val channelResult = runCatching {
                                 val channel = withContext(Dispatchers.IO) {
@@ -295,9 +297,6 @@ class MainActivity : ComponentActivity() {
                                 }
                                 account.copy(userName = channel.title, channelId = channel.id)
                             }
-                            // A newer sign-in or a disconnection took over the stored account during
-                            // the lookup; this result must not overwrite or remove it.
-                            if (!account.isSameSignIn(tokenManager.getAccount(provider))) return@launch
                             if (channelResult.isFailure) {
                                 withContext(Dispatchers.IO) {
                                     runCatching {
@@ -305,10 +304,6 @@ class MainActivity : ComponentActivity() {
                                             account.refreshToken ?: account.accessToken,
                                         )
                                     }
-                                }
-                                // Keeps an account that replaced this one during revocation.
-                                viewModel.abandonProviderSignIn(provider, account.signInId) {
-                                    oauthManager.disconnect(provider)
                                 }
                                 Toast.makeText(
                                     this@MainActivity,
@@ -322,10 +317,7 @@ class MainActivity : ComponentActivity() {
                         } else {
                             account
                         }
-                        if (resolvedAccount != account && !tokenManager.saveAccount(resolvedAccount)) {
-                            viewModel.abandonProviderSignIn(provider, account.signInId) {
-                                oauthManager.disconnect(provider)
-                            }
+                        if (!tokenManager.saveNewSignIn(resolvedAccount)) {
                             Toast.makeText(
                                 this@MainActivity,
                                 "Secure account storage is unavailable",
@@ -335,7 +327,7 @@ class MainActivity : ComponentActivity() {
                         }
                         showConnectionResult(
                             provider,
-                            viewModel.addProviderDestination(provider, account.signInId),
+                            viewModel.addProviderDestination(provider, resolvedAccount.signInId),
                         )
                     }
                 },
@@ -360,9 +352,9 @@ class MainActivity : ComponentActivity() {
 
         val destinationStorage = SecureDestinationStorage(applicationContext)
         // Initialize OAuth before restoring the destination list.
-        tokenManager = TokenManager(applicationContext)
-        oauthManager = OAuthManager(applicationContext, tokenManager)
-        // The view model outlives this Activity; it must read the account store created here.
+        tokenManager = TokenManager.get(applicationContext)
+        oauthManager = OAuthManager(applicationContext)
+        // The view model reads the process-wide account store that every Activity shares.
         val accounts = tokenManager
         viewModel.attachAccounts { accounts.getAccount(it)?.signInId }
         lifecycleScope.launch {
@@ -610,6 +602,7 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_PENDING_CAMERA_SOURCE, pendingCameraSource?.name)
         outState.putBoolean(STATE_PENDING_LIVE_SCREEN_SWITCH, pendingLiveScreenSwitch)
+        outState.putString(STATE_PENDING_OAUTH_PROVIDER, pendingOAuthProvider?.name)
         pendingLiveAudioSettings?.let { settings ->
             outState.putBooleanArray(
                 STATE_PENDING_LIVE_AUDIO,
@@ -622,6 +615,9 @@ class MainActivity : ComponentActivity() {
         pendingCameraSource = state.getString(STATE_PENDING_CAMERA_SOURCE)
             ?.let { name -> VideoSource.entries.firstOrNull { it.name == name } }
         pendingLiveScreenSwitch = state.getBoolean(STATE_PENDING_LIVE_SCREEN_SWITCH)
+        // A sign-in result delivered to a recreated Activity still needs its provider.
+        pendingOAuthProvider = state.getString(STATE_PENDING_OAUTH_PROVIDER)
+            ?.let { name -> StreamingProvider.entries.firstOrNull { it.name == name } }
         pendingLiveAudioSettings = state.getBooleanArray(STATE_PENDING_LIVE_AUDIO)
             ?.takeIf { it.size == 2 }
             ?.let { (microphone, systemAudio) ->
@@ -854,7 +850,7 @@ class MainActivity : ComponentActivity() {
                 val account = withContext(Dispatchers.IO) {
                     twitchAuthClient.awaitAccount(clientId, authorization)
                 }
-                if (!tokenManager.saveAccount(account)) {
+                if (!tokenManager.saveNewSignIn(account)) {
                     error("Secure token storage is unavailable")
                 }
                 showConnectionResult(
@@ -878,7 +874,7 @@ class MainActivity : ComponentActivity() {
                 provider,
                 account.signInId,
                 revoke = { revokeProviderAccess(provider, account) },
-                forgetAccount = { oauthManager.disconnect(provider) },
+                forgetAccount = { tokenManager.removeIfSameSignIn(provider, account.signInId) },
             )
         }
     }
@@ -956,8 +952,9 @@ class MainActivity : ComponentActivity() {
                         ?: error("Configure the Twitch client ID")
                     if (account.expiresAtMs <= System.currentTimeMillis() + TOKEN_EXPIRY_SKEW_MS) {
                         account = twitchAuthClient.refreshAccount(clientId, account)
-                        if (!tokenManager.saveAccount(account)) {
-                            error("Secure token storage is unavailable")
+                        // A newer sign-in accepted during the refresh must not be overwritten.
+                        if (!tokenManager.replaceIfSameSignIn(account)) {
+                            error(refreshNotSavedMessage(account))
                         }
                     }
                     put(
@@ -982,14 +979,26 @@ class MainActivity : ComponentActivity() {
         if (account.expiresAtMs > System.currentTimeMillis() + TOKEN_EXPIRY_SKEW_MS) {
             return account.accessToken
         }
-        return suspendCoroutine { continuation ->
+        val refreshed = suspendCoroutine { continuation ->
             oauthManager.refreshToken(
-                provider = StreamingProvider.YOUTUBE,
-                onSuccess = continuation::resume,
+                account = account,
+                onSuccess = { accessToken, expiresAtMs ->
+                    continuation.resume(account.copy(accessToken = accessToken, expiresAtMs = expiresAtMs))
+                },
                 onError = { continuation.resumeWithException(IllegalStateException(it)) },
             )
         }
+        // The token belongs to the sign-in that requested it; a newer sign-in keeps its own.
+        if (!tokenManager.replaceIfSameSignIn(refreshed)) error(refreshNotSavedMessage(refreshed))
+        return refreshed.accessToken
     }
+
+    private fun refreshNotSavedMessage(account: ProviderAccount): String =
+        if (account.isSameSignIn(tokenManager.getAccount(account.provider))) {
+            "Secure token storage is unavailable"
+        } else {
+            "${account.provider.displayName} was connected again while preparing. Go Live again."
+        }
 
     private fun continueStreamingPermissionFlow() {
         // Request notification permission on Android 13+
@@ -1162,6 +1171,7 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_CAMERA_SOURCE = "pending_camera_source"
         const val STATE_PENDING_LIVE_SCREEN_SWITCH = "pending_live_screen_switch"
         const val STATE_PENDING_LIVE_AUDIO = "pending_live_audio"
+        const val STATE_PENDING_OAUTH_PROVIDER = "pending_oauth_provider"
     }
 }
 

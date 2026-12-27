@@ -171,7 +171,12 @@ disconnected, in a connection operation, or connected with its locally retained
 account label.
 Connecting creates exactly one provider-managed destination. Each sign-in has
 its own random identifier, kept with the encrypted account record and unchanged
-by filling in channel details or refreshing tokens. A saved switch records the
+by filling in channel details or refreshing tokens. Each account record change
+is written in one commit and used only once it is on disk. A YouTube sign-in is
+stored only after its channel lookup succeeds, so a failed lookup leaves any
+earlier account untouched. A token refresh is saved only while the sign-in that
+requested it is still stored, and disconnection removes an account only while
+its sign-in is still stored. A saved switch records the
 sign-in it was set for and applies only to that sign-in, so a new sign-in
 starts on and never inherits an earlier account's choice, while a stored
 account keeps its own choice until it is disconnected. A switch change applies
@@ -179,15 +184,13 @@ to the account stored at that moment. A connection completed during a session
 appears once the session ends if its sign-in is still the stored account; a
 later sign-in of the same provider replaces it. Ogh stores the YouTube and
 Twitch choices independently and restores them after app restart; activity
-recreation during a session keeps the session's list. If those preferences
+recreation keeps the list already restored, including a session's list. If those preferences
 cannot be read, provider destinations stay off. Failed switch writes leave the
 switch unchanged and display an error until a switch is saved, which also
 clears a preference read error. Nothing changes the saved choice during
 revocation. Revocation holds up Go Live only while that provider's destination
 is enabled. If a new sign-in replaces the account during revocation, the new
-account keeps its credentials and destination. A YouTube channel lookup whose
-sign-in was replaced or disconnected meanwhile is discarded without saving or
-removing the stored account. Successful disconnection removes the account and
+account keeps its credentials and destination. Successful disconnection removes the account and
 destination before clearing the switch. Google's `invalid_token` answer counts
 as revoked. If cleanup fails, Ogh warns the user and retries on startup for
 confirmed disconnected accounts; a choice saved for a replaced sign-in is also

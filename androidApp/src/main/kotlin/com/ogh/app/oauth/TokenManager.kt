@@ -4,26 +4,51 @@ import android.content.Context
 import android.util.Log
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 
 /**
  * Manages OAuth tokens for connected provider accounts.
  *
  * Tokens are encrypted with AES-GCM using a non-exportable Android Keystore key.
  * Storage initialization and decryption fail closed; tokens are never stored in plaintext.
+ *
+ * One instance serves the whole process ([get]). Each change writes the whole account record
+ * in one commit off the main thread and is published only once it is on disk, so a destination
+ * switch is never saved for a sign-in whose record could be lost.
  */
-class TokenManager(context: Context) {
+class TokenManager internal constructor(
+    private val storage: TokenStorage?,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val log: TokenLog,
+) {
 
     companion object {
         private const val TAG = "TokenManager"
         private const val LEGACY_SIGN_IN_ID = "legacy"
+
+        @Volatile
+        private var instance: TokenManager? = null
+
+        /** The process-wide token store, shared by every Activity and callback. */
+        fun get(context: Context): TokenManager = instance ?: synchronized(this) {
+            instance ?: TokenManager(openStorage(context.applicationContext), Dispatchers.IO, AndroidTokenLog)
+                .also { instance = it }
+        }
+
+        private fun openStorage(context: Context): TokenStorage? =
+            runCatching { AndroidKeystoreTokenStorage(context) }
+                .onFailure { Log.e(TAG, "Secure token storage is unavailable", it) }
+                .getOrNull()
     }
 
-    private val storage = runCatching { AndroidKeystoreTokenStorage(context) }
-        .onFailure { Log.e(TAG, "Secure token storage is unavailable", it) }
-        .getOrNull()
+    /** Guards the stored records and [accounts] together. */
+    private val lock = Any()
 
     /** A partial read must not be interpreted as evidence of disconnection. */
     var accountsLoadedSuccessfully: Boolean = storage != null
@@ -36,38 +61,72 @@ class TokenManager(context: Context) {
         loadAll()
     }
 
-    fun saveAccount(account: ProviderAccount): Boolean {
-        val secureStorage = storage ?: return false
-        val key = account.provider.name
-        val stored = runCatching {
-            secureStorage.write("${key}_access_token", account.accessToken)
-            secureStorage.write("${key}_refresh_token", account.refreshToken)
-            secureStorage.write("${key}_expires_at", account.expiresAtMs.toString())
-            secureStorage.write("${key}_user_name", account.userName)
-            secureStorage.write("${key}_channel_id", account.channelId)
-            // Written last: an interrupted save keeps the earlier sign-in's switch, which can only
-            // leave the destination off.
-            secureStorage.write("${key}_sign_in_id", account.signInId)
-        }.onFailure {
-            Log.e(TAG, "Failed to store ${account.provider.displayName} account securely", it)
-        }.isSuccess
-        if (!stored) return false
+    /** Stores a new sign-in, replacing any earlier account of its provider. */
+    suspend fun saveNewSignIn(account: ProviderAccount): Boolean = write { store ->
+        writeAccount(store, account)
+    }
 
-        val updated = _accounts.value.toMutableMap()
-        updated[account.provider] = account
-        _accounts.value = updated
-        Log.i(TAG, "Account saved: ${account.provider.displayName}")
+    /**
+     * Saves refreshed tokens of [updated] only while its sign-in is still the stored one, so a
+     * refresh that finishes after a newer sign-in never overwrites it.
+     */
+    suspend fun replaceIfSameSignIn(updated: ProviderAccount): Boolean = write { store ->
+        updated.isSameSignIn(_accounts.value[updated.provider]) && writeAccount(store, updated)
+    }
+
+    /** Removes the account of [provider] only while [signInId] is the stored sign-in. */
+    suspend fun removeIfSameSignIn(provider: StreamingProvider, signInId: String): Boolean = write { store ->
+        _accounts.value[provider]?.signInId == signInId && removeStoredAccount(store, provider)
+    }
+
+    /** Removes the account of [provider], whatever sign-in it is. */
+    suspend fun removeAccount(provider: StreamingProvider): Boolean = write { store ->
+        removeStoredAccount(store, provider)
+    }
+
+    fun getAccount(provider: StreamingProvider): ProviderAccount? = _accounts.value[provider]
+
+    private suspend fun write(change: (TokenStorage) -> Boolean): Boolean {
+        val store = storage ?: return false
+        return withContext(ioDispatcher) {
+            synchronized(lock) {
+                runCatching { change(store) }
+                    .onFailure { log.error("Failed to update secure account storage", it) }
+                    .getOrDefault(false)
+            }
+        }
+    }
+
+    /** Called with [lock] held. */
+    private fun writeAccount(store: TokenStorage, account: ProviderAccount): Boolean {
+        val key = account.provider.name
+        val written = store.writeAll(
+            mapOf(
+                "${key}_access_token" to account.accessToken,
+                "${key}_refresh_token" to account.refreshToken,
+                "${key}_expires_at" to account.expiresAtMs.toString(),
+                "${key}_user_name" to account.userName,
+                "${key}_channel_id" to account.channelId,
+                "${key}_sign_in_id" to account.signInId,
+            ),
+        )
+        if (!written) return false
+        _accounts.update { it + (account.provider to account) }
+        log.info("Account saved: ${account.provider.displayName}")
         return true
     }
 
-    fun updateAccessToken(provider: StreamingProvider, accessToken: String, expiresAtMs: Long) {
-        val existing = _accounts.value[provider] ?: return
-        saveAccount(existing.copy(accessToken = accessToken, expiresAtMs = expiresAtMs))
+    /** Called with [lock] held, or during construction. */
+    private fun removeStoredAccount(store: TokenStorage, provider: StreamingProvider): Boolean {
+        if (!store.removeAll(accountKeys(provider))) return false
+        _accounts.update { it - provider }
+        log.info("Account removed: ${provider.displayName}")
+        return true
     }
 
-    fun removeAccount(provider: StreamingProvider) {
+    private fun accountKeys(provider: StreamingProvider): List<String> {
         val key = provider.name
-        storage?.remove(
+        return listOf(
             "${key}_access_token",
             "${key}_refresh_token",
             "${key}_expires_at",
@@ -75,14 +134,7 @@ class TokenManager(context: Context) {
             "${key}_channel_id",
             "${key}_sign_in_id",
         )
-
-        val updated = _accounts.value.toMutableMap()
-        updated.remove(provider)
-        _accounts.value = updated
-        Log.i(TAG, "Account removed: ${provider.displayName}")
     }
-
-    fun getAccount(provider: StreamingProvider): ProviderAccount? = _accounts.value[provider]
 
     private fun loadAll() {
         val secureStorage = storage ?: return
@@ -104,11 +156,27 @@ class TokenManager(context: Context) {
                 )
             }.onFailure {
                 accountsLoadedSuccessfully = false
-                Log.e(TAG, "Failed to decrypt ${provider.displayName} account", it)
-                removeAccount(provider)
+                log.error("Failed to decrypt ${provider.displayName} account", it)
+                runCatching { removeStoredAccount(secureStorage, provider) }
             }
         }
         _accounts.value = loaded
-        Log.i(TAG, "Loaded ${loaded.size} connected accounts")
+        log.info("Loaded ${loaded.size} connected accounts")
+    }
+}
+
+/** Logging seam so the token store can run in plain JVM tests. */
+internal interface TokenLog {
+    fun info(message: String)
+    fun error(message: String, error: Throwable)
+}
+
+private object AndroidTokenLog : TokenLog {
+    override fun info(message: String) {
+        Log.i("TokenManager", message)
+    }
+
+    override fun error(message: String, error: Throwable) {
+        Log.e("TokenManager", message, error)
     }
 }

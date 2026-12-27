@@ -86,8 +86,8 @@ internal class OghDeviceDriver {
     private var rotationChanged = false
 
     fun removeProviderAccounts() {
-        val tokenManager = TokenManager(targetContext)
-        StreamingProvider.entries.forEach(tokenManager::removeAccount)
+        val tokenManager = TokenManager.get(targetContext)
+        runBlocking { StreamingProvider.entries.forEach { tokenManager.removeAccount(it) } }
     }
 
     /** Seeds silent settings (audio off avoids RECORD_AUDIO / extra projection prompts). */

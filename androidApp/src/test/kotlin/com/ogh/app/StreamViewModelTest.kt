@@ -232,7 +232,7 @@ class StreamViewModelTest {
             restarted.restoreDestinations(emptyList(), accountsLoadedSuccessfully = false)
             assertFalse(restarted.destinationRepository.destinations.value.single().enabled)
             assertEquals(false, store.enabled(youtube))
-            restarted.restoreDestinations(emptyList())
+            StreamViewModel(providerSettings = store).withAccounts(accounts).restoreDestinations(emptyList())
             assertNull(store.enabled(youtube))
             assertEquals(1, disconnectCalls)
             assertEquals(DestinationType.TWITCH_OAUTH, vm.destinationRepository.destinations.value.single().type)
@@ -341,7 +341,10 @@ class StreamViewModelTest {
                     StreamingProvider.TWITCH,
                     old,
                     revoke = { revocation.await() },
-                    forgetAccount = { forgotten = true },
+                    forgetAccount = {
+                        forgotten = true
+                        true
+                    },
                 )
             }
             runCurrent()
@@ -802,7 +805,7 @@ class StreamViewModelTest {
     /** Review thread 5068797983: a queued connection must not survive Activity recreation. */
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun providerConnection_deferredDuringSessionIsDroppedAfterRecreationAndFailedSignIn() = runTest {
+    fun providerConnection_deferredDuringSessionIsDroppedAfterRecreationAndAccountRemoval() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
             val vm = StreamViewModel(providerSettings = FakeProviderSettings())
@@ -814,19 +817,42 @@ class StreamViewModelTest {
             assertTrue(vm.beginPreparing())
             assertTrue(vm.addProviderDestination(StreamingProvider.YOUTUBE, firstActivity.signIn(StreamingProvider.YOUTUBE)))
 
-            // The Activity is recreated with its own account store; the old one is never updated again.
+            // The Activity is recreated and attaches its account store; the old one is never updated again.
             val recreated = FakeAccounts().apply { signIns.putAll(firstActivity.signIns) }
             vm.withAccounts(recreated)
-            // A second sign-in replaces the account, then its channel lookup fails and it is removed.
-            val failed = recreated.signIn(StreamingProvider.YOUTUBE)
-            assertTrue(vm.abandonProviderSignIn(StreamingProvider.YOUTUBE, failed) { recreated.remove(StreamingProvider.YOUTUBE) })
+            // The account is removed through the recreated Activity before the session ends.
+            recreated.remove(StreamingProvider.YOUTUBE)
 
             vm.preparationFailed("Stopped", isError = false)
             runCurrent()
             assertEquals(listOf(manual), vm.destinationRepository.destinations.value)
-            // A sign-in already replaced by a newer one is not removed.
-            val newer = recreated.signIn(StreamingProvider.YOUTUBE)
-            assertFalse(vm.abandonProviderSignIn(StreamingProvider.YOUTUBE, failed) { error("must keep $newer") })
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun restoreDestinations_onRecreationKeepsSwitchesDespiteReadError() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val accounts = FakeAccounts().apply {
+                signIn(StreamingProvider.YOUTUBE)
+                signIn(StreamingProvider.TWITCH)
+            }
+            val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            val twitch = vm.destinationRepository.destinations.value.single { it.type == DestinationType.TWITCH_OAUTH }
+            vm.toggleDestination(twitch.id)
+            runCurrent()
+            val before = vm.destinationRepository.destinations.value
+
+            // Activity recreation outside a session while preferences cannot be read.
+            store.failReads = true
+            vm.restoreDestinations(emptyList())
+            assertEquals(before, vm.destinationRepository.destinations.value)
+            assertEquals("Ready to stream", vm.statusMessage.value)
         } finally {
             Dispatchers.resetMain()
         }
@@ -1331,9 +1357,7 @@ private class FakeAccounts {
     /** Stores a new sign-in of [provider], replacing any earlier one, and returns its ID. */
     fun signIn(provider: StreamingProvider): String = "sign-in-${++lastSignIn}".also { signIns[provider] = it }
 
-    fun remove(provider: StreamingProvider) {
-        signIns.remove(provider)
-    }
+    fun remove(provider: StreamingProvider): Boolean = signIns.remove(provider) != null
 
     /** What a new process would read from the same storage. */
     fun copy() = FakeAccounts().also { it.signIns.putAll(signIns) }
