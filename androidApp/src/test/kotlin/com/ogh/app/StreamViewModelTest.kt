@@ -549,6 +549,16 @@ class StreamViewModelTest {
 
             assertTrue(vm.destinationRepository.destinations.value.single().enabled)
             assertEquals("Preparing stream…", vm.statusMessage.value)
+
+            // The same once the session is live: recreation keeps the list and the live status.
+            vm.onConnectionSuccess()
+            val liveList = vm.destinationRepository.destinations.value
+            vm.restoreDestinations(emptyList())
+
+            assertEquals(StreamState.STREAMING, vm.streamState.value)
+            assertEquals(liveList, vm.destinationRepository.destinations.value)
+            assertTrue(vm.destinationRepository.destinations.value.single().enabled)
+            assertEquals("Live", vm.statusMessage.value)
         } finally {
             Dispatchers.resetMain()
         }
