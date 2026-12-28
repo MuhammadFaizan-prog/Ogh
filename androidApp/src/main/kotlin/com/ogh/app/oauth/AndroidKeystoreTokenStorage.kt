@@ -2,6 +2,7 @@ package com.ogh.app.oauth
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -16,22 +17,26 @@ import javax.crypto.spec.GCMParameterSpec
  * Stores OAuth values encrypted with a non-exportable Android Keystore key.
  *
  * Encryption failures are propagated so callers never silently downgrade token storage.
+ *
+ * Several writers share one preferences file, such as the account store and the destination
+ * list, and Android writes the whole in-memory file with each commit. So a change whose commit
+ * fails is taken back out of memory, and a later write by another writer never stores it.
  */
-internal class AndroidKeystoreTokenStorage(context: Context) : TokenStorage {
+internal class AndroidKeystoreTokenStorage internal constructor(
+    private val preferences: SharedPreferences,
+    private val cipher: TokenCipher,
+) : TokenStorage {
 
-    private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-    private val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+    constructor(context: Context) : this(
+        context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE),
+        KeystoreTokenCipher(),
+    )
 
     // Callers need the write on disk before they act on it, and run this off the main thread.
-    @SuppressLint("ApplySharedPref")
     override fun writeAll(values: Map<String, String?>): Boolean {
         // Encrypt everything first so a failure leaves the stored record untouched.
-        val encrypted = values.mapValues { (_, value) -> value?.let(::encrypt) }
-        val editor = preferences.edit()
-        for ((name, value) in encrypted) {
-            if (value == null) editor.remove(name) else editor.putString(name, value)
-        }
-        return editor.commit()
+        val encrypted = values.mapValues { (_, value) -> value?.let(cipher::encrypt) }
+        return commitOrUndo(encrypted)
     }
 
     fun write(name: String, value: String?) {
@@ -41,11 +46,64 @@ internal class AndroidKeystoreTokenStorage(context: Context) : TokenStorage {
         }
 
         preferences.edit {
-            putString(name, encrypt(value))
+            putString(name, cipher.encrypt(value))
         }
     }
 
-    private fun encrypt(value: String): String {
+    override fun read(name: String): String? {
+        val encoded = preferences.getString(name, null) ?: return null
+        return cipher.decrypt(encoded)
+    }
+
+    override fun names(): Set<String> = preferences.all.keys.toSet()
+
+    fun remove(vararg names: String) {
+        preferences.edit {
+            names.forEach(::remove)
+        }
+    }
+
+    override fun removeAll(names: List<String>): Boolean = commitOrUndo(names.associateWith { null })
+
+    /**
+     * Commits [values] (already encrypted; null removes). Android applies an edit in memory before
+     * writing it and keeps it there when the commit fails, where any later commit or apply of this
+     * file would write it; so after a failed commit the previous values are put back in memory,
+     * which needs no encryption and so cannot fail the way encrypting can.
+     */
+    @SuppressLint("ApplySharedPref")
+    private fun commitOrUndo(values: Map<String, String?>): Boolean {
+        val previous = values.keys.associateWith { preferences.getString(it, null) }
+        if (preferences.edit().put(values).commit()) return true
+        preferences.edit().put(previous).commit()
+        return false
+    }
+
+    private fun SharedPreferences.Editor.put(values: Map<String, String?>): SharedPreferences.Editor {
+        for ((name, value) in values) {
+            if (value == null) remove(name) else putString(name, value)
+        }
+        return this
+    }
+
+    internal companion object {
+        const val PREFERENCES_NAME = "ogh_oauth_tokens_v2"
+    }
+}
+
+/** Encrypts the values [AndroidKeystoreTokenStorage] stores. */
+internal interface TokenCipher {
+    fun encrypt(value: String): String
+
+    /** Throws when [encoded] cannot be decrypted. */
+    fun decrypt(encoded: String): String
+}
+
+/** AES-GCM with a non-exportable Android Keystore key. */
+private class KeystoreTokenCipher : TokenCipher {
+    private val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+
+    override fun encrypt(value: String): String {
         val cipher = Cipher.getInstance(TRANSFORMATION).apply {
             init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         }
@@ -54,8 +112,7 @@ internal class AndroidKeystoreTokenStorage(context: Context) : TokenStorage {
         return Base64.encodeToString(payload, Base64.NO_WRAP)
     }
 
-    override fun read(name: String): String? {
-        val encoded = preferences.getString(name, null) ?: return null
+    override fun decrypt(encoded: String): String {
         val payload = Base64.decode(encoded, Base64.NO_WRAP)
         require(payload.size > GCM_IV_LENGTH_BYTES) { "Invalid encrypted token payload" }
 
@@ -69,21 +126,6 @@ internal class AndroidKeystoreTokenStorage(context: Context) : TokenStorage {
             )
         }
         return cipher.doFinal(encrypted).toString(Charsets.UTF_8)
-    }
-
-    override fun names(): Set<String> = preferences.all.keys.toSet()
-
-    fun remove(vararg names: String) {
-        preferences.edit {
-            names.forEach(::remove)
-        }
-    }
-
-    @SuppressLint("ApplySharedPref")
-    override fun removeAll(names: List<String>): Boolean {
-        val editor = preferences.edit()
-        names.forEach(editor::remove)
-        return editor.commit()
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -107,7 +149,6 @@ internal class AndroidKeystoreTokenStorage(context: Context) : TokenStorage {
     private companion object {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "ogh_oauth_token_key"
-        const val PREFERENCES_NAME = "ogh_oauth_tokens_v2"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val GCM_IV_LENGTH_BYTES = 12
         const val GCM_TAG_LENGTH_BITS = 128

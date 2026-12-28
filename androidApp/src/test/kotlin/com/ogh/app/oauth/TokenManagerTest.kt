@@ -304,7 +304,7 @@ class TokenManagerTest {
      * Review threads 5074887500 and 5073734133: before a revocation exchanges a refresh token,
      * that is stored with the sign-in. Until renewed tokens of it are stored, also after a failed
      * save of them and a restart, a rejected refresh token does not count as revoked; the mark
-     * goes once renewed tokens are stored or the user was told.
+     * goes once renewed tokens are stored, or becomes an unconfirmed revocation.
      */
     @Test
     fun renewalMark_survivesRestartUntilRenewedTokensAreStored() = runTest {
@@ -324,8 +324,9 @@ class TokenManagerTest {
             val crashed = tokenManager(disk.restarted())
             assertEquals(stored, crashed.tokensToRevoke(twitch, stored.signInId))
             assertTrue(crashed.renewalUnconfirmed(twitch, stored.signInId))
-            assertTrue(crashed.forgetLostRenewal(twitch, stored.signInId))
+            assertTrue(crashed.markRevocationUnconfirmed(twitch, stored.signInId))
             assertFalse(crashed.renewalUnconfirmed(twitch, stored.signInId))
+            assertTrue(crashed.revocationUnconfirmed(twitch, stored.signInId))
 
             val renewed = stored.copy(accessToken = "a1-next", refreshToken = "r1-next")
             assertTrue(tokens.keepRotatedTokens(renewed))
@@ -421,6 +422,188 @@ class TokenManagerTest {
         assertEquals(listOf(PendingRemoval(stored.signInId, stored)), upgraded.pendingRemovalsOf(youtube))
     }
 
+    /**
+     * Review thread 5074887500 (CodeRabbit, 2026-12-29): an unconfirmed revocation is stored
+     * before the user is told, so process death before the warning shows loses nothing. It stays
+     * across restarts, for the account and for an earlier sign-in beside a newer account; while it
+     * is there the sign-in is never removed, a failed acknowledgement keeps it, and only an
+     * acknowledgement lets the next removal finish. A mark that could not be stored leaves the
+     * renewal mark, so the next revocation fails closed again.
+     */
+    @Test
+    fun unconfirmedRevocation_staysStoredUntilAcknowledged() = runTest {
+        for (replaced in listOf(false, true)) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val stored = ProviderAccount(twitch, "a1", "r1", 1L, channelId = "c1")
+            assertTrue(tokens.saveNewSignIn(stored))
+            val newer = ProviderAccount(twitch, "b1", "s1", 1L, channelId = "c2")
+            if (replaced) assertTrue(tokens.saveNewSignIn(newer))
+            assertTrue(tokens.beginRenewal(stored))
+
+            disk.commitsToFail = 1
+            assertFalse(tokens.markRevocationUnconfirmed(twitch, stored.signInId))
+            assertTrue(tokens.renewalUnconfirmed(twitch, stored.signInId))
+            assertTrue(tokenManager(disk.restarted()).renewalUnconfirmed(twitch, stored.signInId))
+            assertTrue(tokens.unconfirmedRevocations.value.isEmpty())
+
+            assertTrue(tokens.markRevocationUnconfirmed(twitch, stored.signInId))
+            // The process dies before the warning is shown.
+            var app = tokenManager(disk.restarted())
+            assertTrue(app.revocationUnconfirmed(twitch, stored.signInId), "replaced=$replaced")
+            assertFalse(app.renewalUnconfirmed(twitch, stored.signInId))
+            assertEquals(setOf(twitch), app.unconfirmedRevocations.value)
+            assertFalse(app.removeIfSameSignIn(twitch, stored.signInId))
+            assertFalse(app.forgetRevokedPending(twitch, stored.signInId))
+            assertEquals(stored, app.tokensToRevoke(twitch, stored.signInId))
+            if (replaced) assertEquals(newer, app.getAccount(twitch)) else assertEquals(stored, app.getAccount(twitch))
+
+            val appDisk = disk.restarted()
+            app = tokenManager(appDisk)
+            appDisk.commitsToFail = 1
+            assertFalse(app.acknowledgeUnconfirmedRevocations(twitch))
+            assertEquals(setOf(twitch), app.unconfirmedRevocations.value)
+            assertTrue(tokenManager(appDisk.restarted()).revocationUnconfirmed(twitch, stored.signInId))
+
+            assertTrue(app.acknowledgeUnconfirmedRevocations(twitch))
+            assertTrue(app.unconfirmedRevocations.value.isEmpty())
+            val acknowledged = tokenManager(appDisk.restarted())
+            assertFalse(acknowledged.revocationUnconfirmed(twitch, stored.signInId))
+            assertTrue(acknowledged.unconfirmedRevocations.value.isEmpty())
+            val removed = if (replaced) {
+                acknowledged.forgetRevokedPending(twitch, stored.signInId)
+            } else {
+                acknowledged.removeIfSameSignIn(twitch, stored.signInId)
+            }
+            assertTrue(removed, "replaced=$replaced")
+            assertEquals(if (replaced) newer else null, acknowledged.getAccount(twitch))
+        }
+    }
+
+    /**
+     * An unconfirmed revocation of an account goes over to a new sign-in of the same channel,
+     * which takes the account over, so the warning is not lost with the earlier record.
+     */
+    @Test
+    fun unconfirmedRevocation_goesOverToASameChannelSignIn() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val stored = ProviderAccount(twitch, "a1", "r1", 1L, channelId = "c1")
+        assertTrue(tokens.saveNewSignIn(stored))
+        assertTrue(tokens.markRevocationUnconfirmed(twitch, stored.signInId))
+        val again = ProviderAccount(twitch, "a2", "r2", 1L, channelId = "c1")
+        assertTrue(tokens.saveNewSignIn(again))
+        assertNull(tokens.tokensToRevoke(twitch, stored.signInId))
+        assertTrue(tokenManager(disk.restarted()).revocationUnconfirmed(twitch, again.signInId))
+        assertEquals(setOf(twitch), tokens.unconfirmedRevocations.value)
+    }
+
+    /**
+     * Review thread 5074887484 (CodeRabbit, 2026-12-29): a Connect registered on another thread
+     * after the save's change was reduced and checked, before its final attempt check and commit,
+     * waits for that commit and is ordered after it, so the stored sign-in is the one its attempt
+     * check allowed. A Connect registered before the save starts supersedes it. Both providers.
+     */
+    @Test
+    fun connectRegisteredInsideASave_waitsUntilItsCommitEnds() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            var attempt = "first"
+            val earlier = ProviderAccount(provider, "a0", "r0", 1L, channelId = "c0")
+            assertTrue(tokens.saveNewSignIn(earlier))
+
+            var press: Thread? = null
+            var pressState: Thread.State? = null
+            var committed = false
+            tokens.afterChange = {
+                tokens.afterChange = {}
+                press = Thread { tokens.withTransitionsOrdered { attempt = "second:committed=$committed" } }.apply { start() }
+                pressState = awaitBlockedOrDone(press!!)
+            }
+            disk.beforeCommit = { disk.beforeCommit = null; committed = true }
+            val signIn = ProviderAccount(provider, "a1", "r1", 1L, channelId = "c1")
+            val saved = tokens.saveNewSignIn(signIn) { attempt == "first" }
+            press!!.join(5_000)
+
+            assertEquals(Thread.State.BLOCKED, pressState, "${provider.name}: Connect ran inside the save")
+            assertTrue(saved, provider.name)
+            assertEquals("second:committed=true", attempt, provider.name)
+            assertEquals(signIn, tokens.getAccount(provider))
+            assertEquals(signIn, tokenManager(disk.restarted()).getAccount(provider))
+
+            // Registered before the save: superseded, nothing stored.
+            tokens.withTransitionsOrdered { attempt = "third" }
+            val superseded = ProviderAccount(provider, "a2", "r2", 1L, channelId = "c2")
+            assertFalse(tokens.saveNewSignIn(superseded) { attempt == "second:committed=true" })
+            assertEquals(signIn, tokenManager(disk.restarted()).getAccount(provider))
+        }
+    }
+
+    /**
+     * Review comment 5079459928 (CodeRabbit, 5c8b834): in X, Y, X again, the first X sign-in is
+     * already a pending removal when X signs in again; it is handed over with the account of the
+     * same channel too, so Disconnect never revokes it, while Y stays a pending removal.
+     */
+    @Test
+    fun sameChannelPendingSignIn_isHandedOverToo() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val x = ProviderAccount(provider, "x1", "rx1", 1L, channelId = "X")
+            val y = ProviderAccount(provider, "y1", "ry1", 1L, channelId = "Y")
+            val xAgain = ProviderAccount(provider, "x2", "rx2", 1L, channelId = "X")
+            assertTrue(tokens.saveNewSignIn(x))
+            assertTrue(tokens.saveNewSignIn(y))
+            assertEquals(listOf(PendingRemoval(x.signInId, x)), tokens.pendingRemovalsOf(provider))
+
+            assertTrue(tokens.saveNewSignIn(xAgain))
+            assertEquals(xAgain, tokens.getAccount(provider))
+            assertEquals(listOf(PendingRemoval(y.signInId, y)), tokens.pendingRemovalsOf(provider))
+            val restarted = tokenManager(disk.restarted())
+            assertEquals(xAgain, restarted.getAccount(provider))
+            assertEquals(listOf(PendingRemoval(y.signInId, y)), restarted.pendingRemovalsOf(provider))
+            assertNull(restarted.tokensToRevoke(provider, x.signInId))
+        }
+    }
+
+    /**
+     * Review thread 5078426419 (CodeRabbit, 2026-12-29): once the revocation of a sign-in starts,
+     * it is never stored as an account again, while its pending removal is stored and after it is
+     * removed.
+     */
+    @Test
+    fun signInWhoseRevocationStarted_isNeverStoredAgain() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val earlier = ProviderAccount(provider, "a1", "r1", 1L, channelId = "c1")
+            val account = ProviderAccount(provider, "a2", "r2", 1L, channelId = "c2")
+            assertTrue(tokens.saveNewSignIn(earlier))
+            assertTrue(tokens.saveNewSignIn(account))
+
+            tokens.retireSignIn(earlier.signInId)
+            assertFalse(tokens.saveNewSignIn(earlier))
+            assertEquals(account, tokens.getAccount(provider))
+            assertTrue(tokens.forgetRevokedPending(provider, earlier.signInId))
+            assertFalse(tokens.saveNewSignIn(earlier))
+            assertEquals(account, tokens.getAccount(provider))
+            assertEquals(account, tokenManager(disk.restarted()).getAccount(provider))
+            assertTrue(tokens.pendingRemovalsOf(provider).isEmpty())
+        }
+    }
+
     private fun TestScope.tokenManager(disk: FakeTokenStorage) =
         TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog)
+
+    /** Waits until [thread] blocks on a monitor or ends, and returns which. */
+    private fun awaitBlockedOrDone(thread: Thread): Thread.State {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            val state = thread.state
+            if (state == Thread.State.BLOCKED || state == Thread.State.TERMINATED) return state
+            Thread.sleep(1)
+        }
+        return thread.state
+    }
 }

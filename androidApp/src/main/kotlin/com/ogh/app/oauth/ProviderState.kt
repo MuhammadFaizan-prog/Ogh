@@ -20,11 +20,15 @@ enum class SignInStatus {
 /**
  * One stored sign-in. [renewalStarted] records that a revocation began exchanging its refresh
  * token for renewed tokens that are not stored yet (see [ProviderEvent.RenewalStarted]).
+ * [revocationUnconfirmed] records that the provider could not confirm its revocation after such
+ * renewed tokens were lost; it stays until the user acknowledges the warning about it, and while
+ * it is set the sign-in is never removed (see [ProviderEvent.RevocationUnconfirmed]).
  */
 data class SignInRecord(
     val account: ProviderAccount,
     val status: SignInStatus,
     val renewalStarted: Boolean = false,
+    val revocationUnconfirmed: Boolean = false,
 ) {
     val signInId: String get() = account.signInId
 }
@@ -46,6 +50,9 @@ data class ProviderState(
 ) {
     val account: ProviderAccount? get() = active?.let { id -> record(id)?.account }
 
+    /** Sign-ins whose revocation the provider could not confirm, until the user acknowledges it. */
+    val unconfirmedRevocations: List<SignInRecord> get() = signIns.filter { it.revocationUnconfirmed }
+
     /** Sign-ins whose removal is not finished, oldest first. */
     val pendingRemovals: List<SignInRecord> get() = signIns.filter { it.status == SignInStatus.PENDING_REMOVAL }
 
@@ -60,6 +67,7 @@ data class ProviderState(
         val activeRecords = signIns.filter { it.status == SignInStatus.ACTIVE }
         return ids.size == ids.toSet().size &&
             signIns.all { it.account.provider == provider } &&
+            signIns.none { it.renewalStarted && it.revocationUnconfirmed } &&
             when (active) {
                 null -> activeRecords.isEmpty()
                 else -> activeRecords.map { it.signInId } == listOf(active)
@@ -72,9 +80,12 @@ sealed interface ProviderEvent {
     /**
      * A new sign-in, whose Connect is still the current attempt, becomes the account, and the
      * earlier account's switch no longer applies. An earlier account of another channel, which
-     * nobody revoked, becomes a pending removal. One of the same channel is handed over to the new
-     * sign-in and removed: both belong to one grant, which revoking the earlier one could end
-     * for the new one too (see [isSameChannel]).
+     * nobody revoked, becomes a pending removal. Every earlier sign-in of the same channel, the
+     * account or a pending removal, is handed over to the new sign-in and removed: they belong to
+     * one grant, which revoking an earlier one could end for the new one too (see
+     * [isSameChannel]); an unconfirmed revocation of one goes over to the new sign-in, so it stays
+     * until acknowledged. A sign-in that is already stored, such as a
+     * pending removal being revoked, is never accepted again.
      */
     data class SignedIn(val account: ProviderAccount) : ProviderEvent
 
@@ -96,12 +107,22 @@ sealed interface ProviderEvent {
      */
     data class Renewed(val account: ProviderAccount) : ProviderEvent
 
-    /** The user was told that the revocation of [signInId] could not be confirmed. */
-    data class RenewalLossReported(val signInId: String) : ProviderEvent
+    /**
+     * The provider could not confirm the revocation of [signInId] after renewed tokens of it were
+     * lost: kept until [RevocationAcknowledged], and never removed before.
+     */
+    data class RevocationUnconfirmed(val signInId: String) : ProviderEvent
+
+    /**
+     * The user acknowledged the warning that the revocation of [signInId] is not confirmed, so the
+     * next Disconnect may finish it.
+     */
+    data class RevocationAcknowledged(val signInId: String) : ProviderEvent
 
     /**
      * The sign-in [signInId] was revoked, or found revoked: it is removed with its switch. When
-     * [keepAccount] is set it is removed only while it is not the account.
+     * [keepAccount] is set it is removed only while it is not the account. Ignored while its
+     * revocation is unconfirmed (see [RevocationUnconfirmed]).
      */
     data class Removed(val signInId: String, val keepAccount: Boolean = false) : ProviderEvent
 }
@@ -118,12 +139,13 @@ fun reduce(state: ProviderState, event: ProviderEvent): ProviderState = when (ev
         if (account.provider != state.provider || state.record(account.signInId) != null) {
             state
         } else {
-            val handedOver = state.account?.takeIf { isSameChannel(it, account) }?.signInId
+            val handedOver = state.signIns.filter { isSameChannel(it.account, account) }
+            val unconfirmed = handedOver.any { it.revocationUnconfirmed }
             state.copy(
                 active = account.signInId,
-                signIns = state.signIns.filter { it.signInId != handedOver }
+                signIns = state.signIns.filter { it !in handedOver }
                     .map { it.copy(status = SignInStatus.PENDING_REMOVAL) } +
-                    SignInRecord(account, SignInStatus.ACTIVE),
+                    SignInRecord(account, SignInStatus.ACTIVE, revocationUnconfirmed = unconfirmed),
                 // A new sign-in starts on; an earlier sign-in's choice is not inherited.
                 switch = null,
             )
@@ -137,15 +159,20 @@ fun reduce(state: ProviderState, event: ProviderEvent): ProviderState = when (ev
         if (event.signInId != state.active) state else state.copy(switch = SwitchChoice(event.signInId, event.enabled))
     ProviderEvent.StaleSwitchCleared ->
         if (state.switch == null || state.switch.signInId == state.active) state else state.copy(switch = null)
-    is ProviderEvent.RenewalStarted -> state.updateRecord(event.signInId) { it.copy(renewalStarted = true) }
+    is ProviderEvent.RenewalStarted ->
+        state.updateRecord(event.signInId) { if (it.revocationUnconfirmed) it else it.copy(renewalStarted = true) }
     is ProviderEvent.Renewed -> {
         val account = event.account
         if (state.record(account.signInId) == null) state else state.replaceTokens(account, renewalStarted = false)
     }
-    is ProviderEvent.RenewalLossReported -> state.updateRecord(event.signInId) { it.copy(renewalStarted = false) }
+    is ProviderEvent.RevocationUnconfirmed ->
+        state.updateRecord(event.signInId) { it.copy(renewalStarted = false, revocationUnconfirmed = true) }
+    is ProviderEvent.RevocationAcknowledged ->
+        state.updateRecord(event.signInId) { it.copy(renewalStarted = false, revocationUnconfirmed = false) }
     is ProviderEvent.Removed -> {
         val id = event.signInId
-        if (state.record(id) == null || (event.keepAccount && id == state.active)) {
+        val record = state.record(id)
+        if (record == null || record.revocationUnconfirmed || (event.keepAccount && id == state.active)) {
             state
         } else {
             state.copy(
@@ -192,7 +219,8 @@ fun removalTarget(state: ProviderState): RemovalTarget? {
 /**
  * When a write's result is unknown, the stored state is either [before] or [after]. The state that
  * is safe whichever it is: every sign-in of either kept; the account kept only when both agree on
- * it, everything else a pending removal; renewals that either started kept; and the switch kept
+ * it, everything else a pending removal; renewals that either started, and revocations either
+ * left unconfirmed, kept (an unconfirmed one taking the place of a renewal); and the switch kept
  * only when both agree, otherwise off for the account.
  */
 fun uncertainOf(before: ProviderState, after: ProviderState): ProviderState {
@@ -202,9 +230,11 @@ fun uncertainOf(before: ProviderState, after: ProviderState): ProviderState {
         val old = before.record(id)
         val new = after.record(id)
         val newest = (new ?: old)!!
+        val unconfirmed = (old?.revocationUnconfirmed ?: false) || (new?.revocationUnconfirmed ?: false)
         newest.copy(
             status = if (id == active) SignInStatus.ACTIVE else SignInStatus.PENDING_REMOVAL,
-            renewalStarted = (old?.renewalStarted ?: false) || (new?.renewalStarted ?: false),
+            renewalStarted = !unconfirmed && ((old?.renewalStarted ?: false) || (new?.renewalStarted ?: false)),
+            revocationUnconfirmed = unconfirmed,
         )
     }
     val switch = when {
@@ -228,7 +258,11 @@ object ProviderStateCodec {
             val a = record.account
             val fields = listOf(
                 record.status.name,
-                if (record.renewalStarted) "1" else "0",
+                when {
+                    record.revocationUnconfirmed -> "2"
+                    record.renewalStarted -> "1"
+                    else -> "0"
+                },
                 field(a.signInId),
                 field(a.accessToken),
                 field(a.refreshToken),
@@ -267,7 +301,8 @@ object ProviderStateCodec {
                         channelId = unfield(f[7]).orEmpty(),
                         signInId = requireNotNull(unfield(f[2])),
                     )
-                    signIns += SignInRecord(account, SignInStatus.valueOf(f[0]), f[1] == "1")
+                    require(f[1] in setOf("0", "1", "2")) { "Malformed revocation mark" }
+                    signIns += SignInRecord(account, SignInStatus.valueOf(f[0]), f[1] == "1", f[1] == "2")
                 }
                 else -> error("Unknown field")
             }

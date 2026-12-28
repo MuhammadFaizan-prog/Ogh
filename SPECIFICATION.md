@@ -191,18 +191,27 @@ work (token exchange, channel lookup, revocation) never runs under the lock, and
 each operation touches only the sign-in it captured when it started:
 
 - A sign-in attempt starts when Connect is pressed; only the latest attempt of a
-  provider completes. Its attempt is checked under the lock right before the one
-  commit that stores it, so a Connect or Disconnect pressed before that check
-  supersedes it, and one pressed while the commit runs is ordered after it. A
+  provider completes. Connect and Disconnect register their attempt under the
+  same lock the transition holds from its `reduce` to the end of its commit. The
+  attempt check is the last step before that commit, after `reduce` and
+  validation. So every Connect or Disconnect is ordered strictly before or after
+  the check and commit together. One registered before them supersedes the
+  sign-in, and nothing of it is stored. One pressed after the transition took the
+  lock waits for the commit to end and is ordered after it, so the saved sign-in
+  is stored and the newer one replaces it when it completes. A press can
+  therefore wait for at most one storage commit. Once a sign-in's revocation
+  starts, it is never stored as an account again in that process, and a sign-in
+  that is already stored, such as a pending removal, is never accepted again. A
   YouTube sign-in is stored only after its channel lookup succeeds; a Twitch
   device code is opened only while its Connect is the current attempt. A pending
   YouTube attempt is kept across activity recreation and adopted after process
   death unless a newer one began.
 - A new sign-in becomes the account and starts on; the earlier account's switch
   no longer applies. An earlier account of another channel becomes a pending
-  removal holding its tokens, shown as "Removal not finished". One of the same
-  channel is handed over and removed without revocation, since both belong to
-  one grant and revoking the earlier one could end it for the new one.
+  removal holding its tokens, shown as "Removal not finished". Every earlier
+  sign-in of the same channel, the account or a pending removal, is handed over
+  and removed without revocation, since they belong to one grant and revoking an
+  earlier one could end it for the new one.
 - Disconnect chooses what to remove when it is pressed, from what is stored then:
   the oldest pending removal while there is one, which leaves the account, its
   destination and its switch alone and does not hold up Go Live, otherwise the
@@ -221,9 +230,15 @@ each operation touches only the sign-in it captured when it started:
   Ogh records in the sign-in's state that it is about to exchange the refresh
   token, exchanges it, stores the renewed tokens, and only then revokes the new
   access token. When Twitch rejects the refresh token too, the sign-in counts as
-  revoked, unless an earlier exchange's renewed tokens were never stored: then
-  the revocation cannot be confirmed, Ogh asks the user once to remove Ogh under
-  Connections in Twitch's settings, and the next Disconnect finishes.
+  revoked, unless an earlier exchange's renewed tokens were never stored. Then
+  the revocation cannot be confirmed. Ogh stores that in the sign-in's state
+  before telling the user, and Platforms shows "Revocation not confirmed. Remove
+  Ogh under Connections in your Twitch settings." with an "I removed it" action.
+  The warning stays, also after a restart, until the user acknowledges it. Until
+  then, Disconnect of that sign-in reports it again without calling Twitch, and it
+  never reports success or removes the sign-in. After acknowledgement, the next
+  Disconnect finishes. A new sign-in of the same channel takes the warning over
+  with the account.
 - Go Live uses only the sign-in each enabled provider destination showed when
   preparation began, and checks again when capture is handed the endpoints those
   sign-ins produced; a sign-in that replaced one fails the whole preparation and
@@ -245,9 +260,11 @@ removal, retryable, in the same process and after restart.
 | Refresh tokens | Previous state kept | Nothing changed | Previous tokens | Refreshed tokens | Previous tokens |
 | Set a switch | Switch unchanged, error shown | Same | Previous switch | New switch | Previous switch |
 | Record a Twitch exchange | Exchange not started; Disconnect fails, retryable | Same | Nothing exchanged | Mark kept until renewed tokens are stored | Nothing exchanged |
-| Store renewed Twitch tokens | Not revoked; Disconnect fails; the mark stays, so the next attempt fails closed once | Same | Accepted limit: the renewed tokens are lost (Twitch expires them); the mark makes the next attempt fail closed once | Retry revokes the renewed tokens | Same as process death |
+| Store renewed Twitch tokens | Not revoked; Disconnect fails; the mark stays, so the next attempt fails closed | Same | Accepted limit: the renewed tokens are lost (Twitch expires them); the mark makes the next attempt fail closed | Retry revokes the renewed tokens | Same as process death |
+| Store an unconfirmed revocation | The exchange mark stays, so the next Disconnect fails closed the same way; the message is shown | Same | The exchange mark is on disk; the next Disconnect fails closed | Warning shown after restart until acknowledged; Disconnect never finishes before | Same as write fails |
+| Acknowledge the warning | Warning kept; storage error shown | Same | Warning kept | Next Disconnect can finish | Warning kept |
 | Remove after revocation | Sign-in, destination and switch kept; Disconnect fails, retryable | Same | Previous state; the retry revokes again | Removed | Not removed; retryable |
-| Write back after a failed write fails | Value in memory is the previous one, so the stored state stays the previous one | The state safe either way is published (no account unless both agree, every sign-in of either kept as a pending removal, the switch off) and written with the next commit | Disk has the previous state | — | — |
+| Write back after a failed write fails | Value in memory is the previous one, so the stored state stays the previous one | The state safe either way is published (no account unless both agree, every sign-in of either kept as a pending removal, every exchange mark and unconfirmed revocation of either kept, the switch off) and written with the next commit | Disk has the previous state | — | — |
 
 A stored state that cannot be read is kept as it is: its provider shows
 "Removal not finished", nothing writes it, and Disconnect reads it again; once it

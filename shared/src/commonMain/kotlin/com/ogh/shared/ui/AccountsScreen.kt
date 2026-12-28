@@ -34,6 +34,8 @@ fun AccountsScreen(
     onDisconnect: (StreamingProvider) -> Unit,
     onBack: () -> Unit,
     pendingRemovals: Set<StreamingProvider> = emptySet(),
+    unconfirmedRevocations: Set<StreamingProvider> = emptySet(),
+    onAcknowledgeUnconfirmed: (StreamingProvider) -> Unit = {},
 ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -88,9 +90,41 @@ fun AccountsScreen(
                     onConnect = { onConnect(provider) },
                     onDisconnect = { onDisconnect(provider) },
                 )
+                if (provider in unconfirmedRevocations) {
+                    UnconfirmedRevocationNotice(provider) { onAcknowledgeUnconfirmed(provider) }
+                }
             }
 
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+/**
+ * Stays until acknowledged, also after a restart: the provider could not confirm that Ogh's access
+ * was removed, and Disconnect does not finish that sign-in before the user confirms removing Ogh
+ * in the provider's settings.
+ */
+@Composable
+private fun UnconfirmedRevocationNotice(provider: StreamingProvider, onAcknowledge: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(
+                text = "Revocation not confirmed. Remove Ogh under Connections in your ${provider.displayName} settings.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            TextButton(
+                onClick = onAcknowledge,
+                modifier = Modifier.semantics {
+                    contentDescription = "I removed Ogh in ${provider.displayName} settings"
+                },
+            ) {
+                Text("I removed it", style = MaterialTheme.typography.labelMedium)
+            }
         }
     }
 }

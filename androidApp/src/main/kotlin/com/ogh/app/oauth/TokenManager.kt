@@ -26,6 +26,8 @@ import java.security.MessageDigest
  * whole process ([get]), and every change is one transition: under one lock, [reduce] the state,
  * write the whole new value in one commit off the main thread, and publish it only once it is on
  * disk. Network work never runs under the lock; each operation names the sign-in it captured.
+ * Sign-in attempts are registered under the same lock ([withTransitionsOrdered]), so a Connect is
+ * ordered strictly before or after each transition.
  */
 class TokenManager internal constructor(
     private val storage: TokenStorage?,
@@ -57,8 +59,21 @@ class TokenManager internal constructor(
         private fun stateKey(provider: StreamingProvider) = "$STATE_PREFIX${provider.name}"
     }
 
-    /** Guards [states], [unreadable], [uncertain], [legacyLeft] and the stored values together. */
+    /**
+     * Guards [states], [unreadable], [uncertain], [legacyLeft], [retired] and the stored values
+     * together, and orders sign-in attempts with transitions ([withTransitionsOrdered]).
+     */
     private val lock = Any()
+
+    /** Sign-ins whose revocation started in this process ([retireSignIn]); never stored again. */
+    private val retired = mutableSetOf<String>()
+
+    /**
+     * Runs in each transition after its change is reduced and checked, before its final check and
+     * commit, with the lock held. Lets tests act inside that window.
+     */
+    @Volatile
+    internal var afterChange: (StreamingProvider) -> Unit = {}
 
     /** A partial read must not be interpreted as evidence of disconnection. */
     var accountsLoadedSuccessfully: Boolean = storage != null
@@ -83,6 +98,15 @@ class TokenManager internal constructor(
 
     private val _pendingRemovals = MutableStateFlow<Map<StreamingProvider, List<PendingRemoval>>>(emptyMap())
 
+    private val _unconfirmedRevocations = MutableStateFlow<Set<StreamingProvider>>(emptySet())
+
+    /**
+     * Providers with a sign-in whose revocation the provider could not confirm. Stored, so it is
+     * shown again after a restart, until the user acknowledges it
+     * ([acknowledgeUnconfirmedRevocations]); until then no Disconnect of that sign-in finishes.
+     */
+    val unconfirmedRevocations: StateFlow<Set<StreamingProvider>> = _unconfirmedRevocations.asStateFlow()
+
     /**
      * For each provider, the sign-ins whose removal is not finished (see [PendingRemoval]),
      * oldest first; a provider without any is absent. None is a usable account. One can exist
@@ -102,16 +126,36 @@ class TokenManager internal constructor(
     fun stateOf(provider: StreamingProvider): ProviderState = states.value.getValue(provider)
 
     /**
+     * Runs [block] under the lock every transition holds from its change to the end of its
+     * commit, so it runs strictly before or after each transition, never inside one. Sign-in
+     * attempts are registered through this, so a Connect is ordered against [saveNewSignIn]'s final
+     * check and commit; it waits for a commit already running, which is one storage write.
+     */
+    fun <T> withTransitionsOrdered(block: () -> T): T = synchronized(lock, block)
+
+    /**
      * Stores a new sign-in as the account of its provider while [isCurrent] holds. [isCurrent] is
-     * checked under the lock right before the one commit that stores it, so a Connect pressed
-     * before that check supersedes it; one pressed while it commits is ordered after it. The
-     * account it replaces becomes a pending removal holding its tokens. Returns false when it was
-     * superseded or could not be stored, which leaves the stored state as it was.
+     * the last step before the one commit that stores it, under the lock that Connect takes to
+     * register an attempt ([withTransitionsOrdered]): a Connect registered before that check
+     * supersedes the sign-in, and one pressed later waits until the commit ends and is ordered
+     * after it. The account it replaces becomes a pending removal holding its tokens. A sign-in
+     * already stored, or whose revocation started ([retireSignIn]), is not stored again. Returns
+     * false when it was superseded or could not be stored, which leaves the stored state as it was.
      */
     suspend fun saveNewSignIn(account: ProviderAccount, isCurrent: () -> Boolean = { true }): Boolean =
-        transition(account.provider) { state ->
-            if (!isCurrent()) null else reduce(state, ProviderEvent.SignedIn(account))
-        } && stateOf(account.provider).active == account.signInId
+        transition(
+            account.provider,
+            finalCheck = { isCurrent() && account.signInId !in retired },
+        ) { state -> reduce(state, ProviderEvent.SignedIn(account)) } &&
+            stateOf(account.provider).active == account.signInId
+
+    /**
+     * Records that a revocation of the sign-in [signInId] starts, so it is never stored again as
+     * an account in this process, even after its record is removed.
+     */
+    fun retireSignIn(signInId: String) {
+        synchronized(lock) { retired += signInId }
+    }
 
     /**
      * Saves refreshed tokens of [updated] only while its sign-in is still the stored one, so a
@@ -124,12 +168,14 @@ class TokenManager internal constructor(
 
     /**
      * Records that a revocation is about to exchange the refresh token of [account]'s sign-in,
-     * which consumes it. Returns false when that could not be stored, or nothing of that sign-in
-     * is stored, so the exchange must not start.
+     * which consumes it. Returns false when that could not be stored, nothing of that sign-in is
+     * stored, or its revocation is unconfirmed ([markRevocationUnconfirmed]), so the exchange must
+     * not start.
      */
     suspend fun beginRenewal(account: ProviderAccount): Boolean =
         transition(account.provider) { state ->
-            state.record(account.signInId)?.let { reduce(state, ProviderEvent.RenewalStarted(account.signInId)) }
+            state.record(account.signInId)?.takeUnless { it.revocationUnconfirmed }
+                ?.let { reduce(state, ProviderEvent.RenewalStarted(account.signInId)) }
         }
 
     /**
@@ -155,11 +201,29 @@ class TokenManager internal constructor(
         stateOf(provider).record(signInId)?.renewalStarted == true
 
     /**
-     * Clears the mark [beginRenewal] left for the sign-in [signInId] once the user was told that
-     * its revocation could not be confirmed, so the next Disconnect can finish.
+     * Stores that the provider could not confirm the revocation of the sign-in [signInId] after
+     * its renewed tokens were lost. The mark [beginRenewal] left is replaced by it, and it stays,
+     * also across restarts, until [acknowledgeUnconfirmedRevocations]. Returns false when it could
+     * not be stored; the renewal mark then stays, so the next Disconnect fails closed again.
      */
-    suspend fun forgetLostRenewal(provider: StreamingProvider, signInId: String): Boolean =
-        transition(provider) { state -> reduce(state, ProviderEvent.RenewalLossReported(signInId)) }
+    suspend fun markRevocationUnconfirmed(provider: StreamingProvider, signInId: String): Boolean =
+        transition(provider) { state ->
+            state.record(signInId)?.let { reduce(state, ProviderEvent.RevocationUnconfirmed(signInId)) }
+        }
+
+    /** Whether the revocation of the sign-in [signInId] is unconfirmed and not acknowledged. */
+    fun revocationUnconfirmed(provider: StreamingProvider, signInId: String): Boolean =
+        stateOf(provider).record(signInId)?.revocationUnconfirmed == true
+
+    /**
+     * The user acknowledged the warning that a revocation of [provider] could not be confirmed:
+     * clears every such mark of it, so the next Disconnect can finish. Returns false when that
+     * could not be stored, which keeps the warning.
+     */
+    suspend fun acknowledgeUnconfirmedRevocations(provider: StreamingProvider): Boolean =
+        transition(provider) { state ->
+            state.unconfirmedRevocations.fold(state) { s, r -> reduce(s, ProviderEvent.RevocationAcknowledged(r.signInId)) }
+        }
 
     /**
      * Reads the stored state of [provider] again while it cannot be read. Returns false while it
@@ -235,28 +299,43 @@ class TokenManager internal constructor(
 
     /**
      * One transition of [provider]: under the lock, [change] the published state (null when it
-     * does not apply), store the result in one commit, and publish it once it is on disk. Returns
-     * true when the change was stored or there was nothing to change.
+     * does not apply) and check the result; then, as the last step before the one commit that
+     * stores it, [finalCheck]; then commit, and publish the result once it is on disk. Nothing
+     * else runs between [finalCheck] and the commit, and anything ordered through
+     * [withTransitionsOrdered] runs before the change or after the commit. Returns true when the
+     * change was stored or there was nothing to change; false when [finalCheck] failed.
      */
-    private suspend fun transition(provider: StreamingProvider, change: (ProviderState) -> ProviderState?): Boolean {
+    private suspend fun transition(
+        provider: StreamingProvider,
+        finalCheck: () -> Boolean = { true },
+        change: (ProviderState) -> ProviderState?,
+    ): Boolean {
         val store = storage ?: return false
         return withContext(ioDispatcher) {
             synchronized(lock) {
                 if (provider in unreadable) return@synchronized false
                 val before = stateOf(provider)
                 val after = change(before) ?: return@synchronized false
-                if (after == before && provider !in uncertain && provider !in legacyLeft) return@synchronized true
-                check(after.isConsistent()) { "Inconsistent ${provider.displayName} state" }
-                runCatching { commit(store, provider, before, after) }
+                val unchanged = after == before && provider !in uncertain && provider !in legacyLeft
+                if (!unchanged) check(after.isConsistent()) { "Inconsistent ${provider.displayName} state" }
+                val values = if (unchanged) null else runCatching { encodeWrite(provider, after) }
+                afterChange(provider)
+                if (!finalCheck()) return@synchronized false
+                if (values == null) return@synchronized true
+                runCatching { commit(store, provider, before, after, values.getOrThrow()) }
                     .onFailure { log.error("Failed to update secure account storage", it) }
                     .getOrDefault(false)
             }
         }
     }
 
+    /** Every value a commit of [after] writes (see [commit]). Called with [lock] held. */
+    private fun encodeWrite(provider: StreamingProvider, after: ProviderState): Map<String, String?> =
+        pendingWrites() + legacyRemovals(provider) + (stateKey(provider) to ProviderStateCodec.encode(after))
+
     /**
-     * Writes [after] in place of [before], together with every uncertain state and the removal of
-     * names an earlier version left. Called with [lock] held.
+     * Writes [values], which store [after] in place of [before], together with every uncertain
+     * state and the removal of names an earlier version left. Called with [lock] held.
      *
      * Android applies an edit in memory before writing it, and keeps it there when the commit
      * fails, so a later commit of any value would write it. After a failed commit, [before] is
@@ -265,8 +344,13 @@ class TokenManager internal constructor(
      * the state that is safe either way is then published and written with the next commit.
      * Throws, changing nothing, when encryption fails.
      */
-    private fun commit(store: TokenStorage, provider: StreamingProvider, before: ProviderState, after: ProviderState): Boolean {
-        val values = pendingWrites() + legacyRemovals(provider) + (stateKey(provider) to ProviderStateCodec.encode(after))
+    private fun commit(
+        store: TokenStorage,
+        provider: StreamingProvider,
+        before: ProviderState,
+        after: ProviderState,
+        values: Map<String, String?>,
+    ): Boolean {
         if (store.writeAll(values)) {
             uncertain.clear()
             legacyLeft.remove(provider)
@@ -302,6 +386,9 @@ class TokenManager internal constructor(
             }
             entries.takeIf { it.isNotEmpty() }?.let { p to it }
         }.toMap()
+        _unconfirmedRevocations.value = StreamingProvider.entries
+            .filter { p -> p !in unreadable && all.getValue(p).unconfirmedRevocations.isNotEmpty() }
+            .toSet()
     }
 
     /**

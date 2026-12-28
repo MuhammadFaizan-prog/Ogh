@@ -340,6 +340,7 @@ class MainActivity : ComponentActivity() {
         // The view model reads the process-wide account store that every Activity shares.
         val accounts = tokenManager
         viewModel.attachAccounts { accounts.getAccount(it)?.signInId }
+        viewModel.orderSignInAttempts { accounts.withTransitionsOrdered(it) }
         lifecycleScope.launch {
             viewModel.restoreDestinations(
                 destinationStorage.load(),
@@ -398,6 +399,7 @@ class MainActivity : ComponentActivity() {
             val streamMetadata by viewModel.streamMetadata.collectAsStateWithLifecycle()
             val connectedAccounts by tokenManager.accounts.collectAsStateWithLifecycle()
             val pendingRemovals by tokenManager.pendingRemovals.collectAsStateWithLifecycle()
+            val unconfirmedRevocations by tokenManager.unconfirmedRevocations.collectAsStateWithLifecycle()
 
             LaunchedEffect(destinations.isEmpty(), streamState) {
                 when {
@@ -536,6 +538,8 @@ class MainActivity : ComponentActivity() {
                             Screen.ACCOUNTS -> AccountsScreen(
                                 connectedAccounts = connectedAccounts,
                                 pendingRemovals = pendingRemovals.keys,
+                                unconfirmedRevocations = unconfirmedRevocations,
+                                onAcknowledgeUnconfirmed = ::acknowledgeUnconfirmedRevocation,
                                 onConnect = { provider -> connectProvider(provider) },
                                 onDisconnect = ::disconnectProvider,
                                 onBack = { navigateBack() },
@@ -858,6 +862,16 @@ class MainActivity : ComponentActivity() {
                 },
                 saveAccount = tokenManager::saveNewSignIn,
             )
+        }
+    }
+
+    /** The user confirmed removing Ogh in the provider's settings after an unconfirmed revocation. */
+    private fun acknowledgeUnconfirmedRevocation(provider: StreamingProvider) {
+        val tokens = tokenManager
+        lifecycleScope.launch {
+            if (!tokens.acknowledgeUnconfirmedRevocations(provider)) {
+                Toast.makeText(this@MainActivity, "Secure account storage is unavailable", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -1336,15 +1350,17 @@ internal fun startProviderDisconnect(
 
 internal const val TWITCH_REVOCATION_UNCONFIRMED_MESSAGE =
     "Twitch could not confirm that Ogh's access was removed. Remove Ogh under Connections in your " +
-        "Twitch settings, then press Disconnect again."
+        "Twitch settings, then confirm it on the Platforms screen."
 
 /**
  * Revokes what the sign-in [signInId] of [provider] left in [tokens]; with [pendingOnly], only
  * tokens a pending removal of it holds. A provider whose stored state could not be read is read
  * again instead. Once revoked, a pending removal of that sign-in beside a newer account goes as
  * well. Throws [RevocationNotFinishedException] with a message for the user when the stored state
- * cannot be read or Twitch could not confirm the revocation; the latter is reported once, so the
- * next Disconnect can finish.
+ * cannot be read or Twitch could not confirm the revocation. The latter is stored
+ * ([TokenManager.markRevocationUnconfirmed]) and shown until the user acknowledges it; until then
+ * every Disconnect of that sign-in throws the same, without revoking or removing anything. Once its
+ * revocation starts, the sign-in is never stored again as an account ([TokenManager.retireSignIn]).
  */
 private suspend fun revokeSignIn(
     tokens: TokenManager,
@@ -1363,15 +1379,21 @@ private suspend fun revokeSignIn(
             "Read the stored ${provider.displayName} sign-ins again. Disconnect what is left.",
         )
     }
+    if (tokens.revocationUnconfirmed(provider, signInId)) {
+        throw RevocationNotFinishedException(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE)
+    }
     val toRevoke = if (pendingOnly) {
         tokens.pendingTokensToRevoke(provider, signInId)
     } else {
         tokens.tokensToRevoke(provider, signInId)
     } ?: return true
+    tokens.retireSignIn(signInId)
     val revoked = try {
         revokeAccess(toRevoke)
     } catch (_: TwitchRevocationUnconfirmedException) {
-        tokens.forgetLostRenewal(provider, signInId)
+        // Stored before it is shown; should that fail, the renewal mark stays, so the next
+        // Disconnect fails closed the same way.
+        tokens.markRevocationUnconfirmed(provider, signInId)
         throw RevocationNotFinishedException(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE)
     }
     if (!revoked) return false

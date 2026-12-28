@@ -58,8 +58,12 @@ data, or uninstalls Ogh.
 
 Disconnecting a provider requests revocation and then deletes Ogh's local
 tokens, account information, and saved destination switch choice together. If
-that cannot be stored, nothing is deleted, Ogh reports the failure, and
-Disconnect can be retried. YouTube users can also revoke access from their
+that cannot be stored, the tokens and account information are kept, Ogh reports
+the failure, and Disconnect can be retried. If Ogh cannot tell whether the write
+reached storage, it keeps the tokens for the retry but turns off and may delete
+the saved switch choice. If Twitch cannot confirm the revocation, Ogh keeps the
+sign-in and shows a warning until the user confirms removing Ogh in Twitch's
+settings. YouTube users can also revoke access from their
 [Google Account connections page](https://myaccount.google.com/connections).
 
 ## User choices

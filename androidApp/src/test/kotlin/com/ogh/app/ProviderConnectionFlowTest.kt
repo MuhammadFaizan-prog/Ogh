@@ -618,6 +618,39 @@ class ProviderConnectionFlowTest {
     }
 
     /**
+     * Review comment 5079459925 (CodeRabbit, 5c8b834): an account whose stored state could not be
+     * read at startup gets its destination back once Disconnect reads it again, following the
+     * switch saved for its sign-in, without a restart. Both providers, switch on and off.
+     */
+    @Test
+    fun recoveredAccount_getsItsDestinationBackWithItsSwitch() = flowTest {
+        for (provider in StreamingProvider.entries) {
+            for (off in listOf(true, false)) {
+                val app = App(manual = listOf(manualDestination()))
+                val account = app.signIn(provider)
+                if (off) app.toggle(provider)
+                val disk = app.disk.restarted().also { it.unreadable += "provider_state_${provider.name}" }
+                val restarted = App(disk, manual = listOf(manualDestination()))
+                assertNull(restarted.row(provider))
+
+                disk.unreadable.clear()
+                restarted.disconnect(provider)
+                advanceUntilIdle()
+                assertEquals(
+                    "Read the stored ${provider.displayName} sign-ins again. Disconnect what is left.",
+                    restarted.messages.last(),
+                )
+                assertEquals(account, restarted.tokens.getAccount(provider))
+                val row = assertNotNull(restarted.row(provider), "${provider.name} off=$off")
+                assertEquals(!off, row.enabled, "${provider.name} off=$off")
+                restarted.toggle(provider)
+                assertEquals(off, restarted.row(provider)!!.enabled)
+                assertEquals(off, restarted.restarted().row(provider)!!.enabled)
+            }
+        }
+    }
+
+    /**
      * Review thread 5073734113: Connect stays available while a Twitch device code is requested,
      * so a code returned for a Connect that a later Connect or a disconnect superseded, which
      * could never complete, is not opened or shown, and its failure is not reported. The current
@@ -863,6 +896,8 @@ class ProviderConnectionFlowTest {
                 assertFalse(retrying.row(provider)!!.enabled)
                 assertEquals(ProviderChoice(stored.signInId, false), retrying.settings.saved[provider])
                 repeat(2) { server.takeRequest() }
+                assertEquals(setOf(provider), retrying.tokens.unconfirmedRevocations.value)
+                assertTrue(retrying.tokens.acknowledgeUnconfirmedRevocations(provider))
 
                 server.enqueue(twitchJson(INVALID_TOKEN, 400))
                 server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
@@ -953,6 +988,171 @@ class ProviderConnectionFlowTest {
     }
 
     /**
+     * Review thread 5074887500 (CodeRabbit, 2026-12-29): Twitch could not confirm a revocation
+     * after the renewed tokens of an exchange were lost. That is stored before the user is told, so
+     * a process that dies before the warning shows comes back with it, as the account or as an
+     * earlier sign-in beside a newer account. Until the user acknowledges it, Disconnect reports
+     * it again without calling Twitch and never reports success or removes anything; once
+     * acknowledged, the next Disconnect finishes. A mark that could not be stored leaves the
+     * renewal mark, so the next Disconnect fails closed again.
+     */
+    @Test
+    fun unconfirmedTwitchRevocation_staysShownAcrossRestartUntilAcknowledged() = flowTest {
+        val provider = StreamingProvider.TWITCH
+        for (mode in listOf("account", "earlier sign-in", "mark not stored")) {
+            val server = MockWebServer().apply { start() }
+            try {
+                val app = App(twitch = twitchClient(server))
+                val stored = app.signIn(provider)
+                // An exchange whose renewed tokens were lost, as by process death after it.
+                assertTrue(app.tokens.beginRenewal(stored))
+                val newer = if (mode == "earlier sign-in") app.signIn(provider) else null
+
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
+                if (mode == "mark not stored") app.disk.commitsToFail = 1
+                app.disconnect(provider)
+                advanceUntilIdle()
+                app.disk.commitsToFail = 0
+                repeat(2) { server.takeRequest() }
+                assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, app.messages.last(), mode)
+
+                // The process dies right after the revocation, before the warning is shown.
+                val restarted = app.restarted()
+                assertEquals(newer ?: stored, restarted.tokens.getAccount(provider), mode)
+                assertEquals(stored, restarted.tokens.tokensToRevoke(provider, stored.signInId), mode)
+                if (mode == "mark not stored") {
+                    assertTrue(restarted.tokens.unconfirmedRevocations.value.isEmpty(), mode)
+                    assertTrue(restarted.tokens.renewalUnconfirmed(provider, stored.signInId), mode)
+                    server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                    server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
+                    restarted.disconnect(provider)
+                    advanceUntilIdle()
+                    repeat(2) { server.takeRequest() }
+                    assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, restarted.messages.last(), mode)
+                }
+                assertEquals(setOf(provider), restarted.tokens.unconfirmedRevocations.value, mode)
+                assertEquals(setOf(provider), restarted.restarted().tokens.unconfirmedRevocations.value, mode)
+
+                // Disconnect does not finish while it is shown, and does not call Twitch.
+                val requests = server.requestCount
+                restarted.disconnect(provider)
+                advanceUntilIdle()
+                assertEquals(requests, server.requestCount, mode)
+                assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, restarted.messages.last(), mode)
+                assertFalse(restarted.messages.any { it.startsWith("Disconnected from") || it.startsWith("Finished removing") }, mode)
+                assertEquals(stored, restarted.tokens.tokensToRevoke(provider, stored.signInId), mode)
+                assertEquals(newer ?: stored, restarted.tokens.getAccount(provider), mode)
+                assertNotNull(restarted.row(provider), mode)
+
+                assertTrue(restarted.tokens.acknowledgeUnconfirmedRevocations(provider), mode)
+                assertTrue(restarted.restarted().tokens.unconfirmedRevocations.value.isEmpty(), mode)
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
+                restarted.disconnect(provider)
+                advanceUntilIdle()
+                repeat(2) { server.takeRequest() }
+                if (newer != null) {
+                    assertEquals("Finished removing an earlier Twitch sign-in", restarted.messages.last(), mode)
+                    assertEquals(newer, restarted.tokens.getAccount(provider), mode)
+                    assertTrue(restarted.row(provider)!!.enabled, mode)
+                } else {
+                    assertEquals("Disconnected from Twitch", restarted.messages.last(), mode)
+                    assertNull(restarted.tokens.getAccount(provider), mode)
+                    assertNull(restarted.row(provider), mode)
+                }
+                assertNull(restarted.tokens.tokensToRevoke(provider, stored.signInId), mode)
+                assertNull(restarted.restarted().tokens.tokensToRevoke(provider, stored.signInId), mode)
+            } finally {
+                server.shutdown()
+            }
+        }
+    }
+
+    /**
+     * Review thread 5074887484 (CodeRabbit, 2026-12-29): a Connect pressed on another thread after
+     * a save's change was reduced and checked, before its final attempt check and commit, waits
+     * for the commit, so it is ordered after it: the saved sign-in is stored and shown, and the
+     * newer sign-in replaces it when it completes. Both providers, with and without an account.
+     */
+    @Test
+    fun connectPressedAfterReduceBeforeCommit_isOrderedAfterTheCommit() = flowTest {
+        for (provider in StreamingProvider.entries) {
+            for (withEarlier in listOf(true, false)) {
+                val app = App()
+                if (withEarlier) app.signIn(provider)
+                var newerAttempt: String? = null
+                var pressState: Thread.State? = null
+                var press: Thread? = null
+                val saved = account(provider)
+                app.tokens.afterChange = {
+                    app.tokens.afterChange = {}
+                    press = Thread { newerAttempt = app.vm.beginProviderSignIn(provider) }.apply { start() }
+                    pressState = awaitBlockedOrDone(press!!)
+                }
+                app.connect(provider) { saved }
+                advanceUntilIdle()
+                app.tokens.afterChange = {}
+                press!!.join(5_000)
+
+                assertEquals(Thread.State.BLOCKED, pressState, "${provider.name}: Connect ran between reduce and commit")
+                val newerId = assertNotNull(newerAttempt)
+                assertTrue(app.vm.isCurrentSignIn(provider, newerId))
+                assertEquals(saved, app.tokens.getAccount(provider))
+                assertEquals(saved, app.restarted().tokens.getAccount(provider))
+
+                val newer = account(provider)
+                app.vm.completeProviderSignIn(provider, newerId, { newer }, app.tokens::saveNewSignIn)
+                advanceUntilIdle()
+                assertEquals(newer, app.tokens.getAccount(provider))
+                assertTrue(app.row(provider)!!.enabled)
+                assertEquals("Connected to ${provider.displayName}", app.messages.last())
+                assertEquals(newer, app.restarted().tokens.getAccount(provider))
+            }
+        }
+    }
+
+    /**
+     * Review thread 5078426419 (CodeRabbit, 2026-12-29): while an earlier sign-in's removal is
+     * finished beside the account, that sign-in is never accepted as the account again, during its
+     * revocation or after it, and Go Live is not held for the account it leaves alone. Both
+     * providers.
+     */
+    @Test
+    fun earlierRemoval_neverAcceptsTheSignInItRevokes() = flowTest {
+        for (provider in StreamingProvider.entries) {
+            val app = App()
+            val earlier = app.signIn(provider)
+            val account = app.signIn(provider)
+            assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), app.tokens.pendingRemovalsOf(provider))
+            val revocation = CompletableDeferred<Boolean>()
+            app.revocation = revocation
+            assertNotNull(app.disconnect(provider))
+            app.revocation = null
+            advanceUntilIdle()
+
+            // A late save of the earlier sign-in during its revocation.
+            app.connect(provider) { earlier }
+            advanceUntilIdle()
+            assertEquals(account, app.tokens.getAccount(provider))
+            assertNull(app.vm.validateForStreaming())
+
+            revocation.complete(true)
+            advanceUntilIdle()
+            assertEquals("Finished removing an earlier ${provider.displayName} sign-in", app.messages.last())
+            assertTrue(app.tokens.pendingRemovalsOf(provider).isEmpty())
+
+            // And after it.
+            app.connect(provider) { earlier }
+            advanceUntilIdle()
+            assertEquals(account, app.tokens.getAccount(provider))
+            assertEquals(account, app.restarted().tokens.getAccount(provider))
+            assertTrue(app.row(provider)!!.enabled)
+            assertNull(app.vm.validateForStreaming())
+        }
+    }
+
+    /**
      * Model-based test of the whole flow as MainActivity wires it, for both providers: each seed
      * runs a random sequence of Connects whose sign-in completes at once, late or with an error,
      * Disconnects whose revocation finishes later or fails, switch changes, Go Live and stop,
@@ -995,13 +1195,20 @@ class ProviderConnectionFlowTest {
                         if (random.nextBoolean()) late.complete(account(p)) else late.completeExceptionally(IOException("late"))
                     }
                     3 -> if (revocations.none { it.first == provider }) {
-                        val revocation = CompletableDeferred<Boolean>()
-                        app.revocation = revocation
-                        if (app.disconnect(provider) != null) {
-                            revocations += provider to revocation
-                            trace += "$step disconnect ${provider.name}"
+                        if (provider == StreamingProvider.TWITCH && random.nextInt(4) == 0) {
+                            // Twitch could not confirm the revocation.
+                            app.revokeError = TwitchRevocationUnconfirmedException()
+                            if (app.disconnect(provider) != null) trace += "$step disconnect ${provider.name} unconfirmed"
+                            app.revokeError = null
+                        } else {
+                            val revocation = CompletableDeferred<Boolean>()
+                            app.revocation = revocation
+                            if (app.disconnect(provider) != null) {
+                                revocations += provider to revocation
+                                trace += "$step disconnect ${provider.name}"
+                            }
+                            app.revocation = null
                         }
-                        app.revocation = null
                     }
                     4 -> revocations.removeFirstOrNull()?.let { (p, revocation) ->
                         trace += "$step revocation ${p.name} done"
@@ -1024,6 +1231,12 @@ class ProviderConnectionFlowTest {
                         app.vm.onConnectionSuccess()
                         sessionList = app.vm.destinationRepository.destinations.value
                     }
+                    9 -> if (provider in app.tokens.unconfirmedRevocations.value && random.nextBoolean()) {
+                        trace += "$step acknowledge ${provider.name}"
+                        app.scope.launch { app.tokens.acknowledgeUnconfirmedRevocations(provider) }
+                    } else {
+                        trace += "$step idle"
+                    }
                     7 -> if (locked) {
                         trace += "$step stop"
                         app.vm.stopStreaming()
@@ -1032,10 +1245,12 @@ class ProviderConnectionFlowTest {
                     8 -> if (!locked) {
                         trace += "$step restart"
                         val before = StreamingProvider.entries.associateWith { app.tokens.getAccount(it) }
+                        val unconfirmedBefore = app.tokens.unconfirmedRevocations.value
                         app.disk.commitsToFail = 0
                         app = app.restarted()
                         lateSignIns.clear()
                         revocations.clear()
+                        if (app.tokens.unconfirmedRevocations.value != unconfirmedBefore) fail("unconfirmed revocations lost on restart")
                         for (p in StreamingProvider.entries) {
                             if (app.tokens.getAccount(p) != before[p]) fail("${p.name} restarted with another account")
                             val row = app.row(p)
@@ -1046,8 +1261,17 @@ class ProviderConnectionFlowTest {
                     }
                     else -> trace += "$step idle"
                 }
+                val unconfirmed = app.tokens.unconfirmedRevocations.value
+                val reported = app.messages.size
                 advanceUntilIdle()
                 app.disk.commitsToFail = 0
+                // No Disconnect finishes for a provider whose unconfirmed revocation was shown.
+                for (p in unconfirmed) {
+                    val finished = app.messages.drop(reported).any {
+                        it == "Disconnected from ${p.displayName}" || it == "Finished removing an earlier ${p.displayName} sign-in"
+                    }
+                    if (finished && p in app.tokens.unconfirmedRevocations.value) fail("${p.name} disconnect finished while unconfirmed")
+                }
 
                 val session = sessionList
                 if (app.vm.streamState.value.locksConfiguration) {
@@ -1124,6 +1348,7 @@ class ProviderConnectionFlowTest {
         val settings = FlowSettings(tokens).also { it.failReads = failReads }
         val vm = StreamViewModel(providerSettings = settings).apply {
             attachAccounts { tokens.getAccount(it)?.signInId }
+            orderSignInAttempts { tokens.withTransitionsOrdered(it) }
         }
         val messages = mutableListOf<String>()
         val revoked = mutableListOf<ProviderAccount>()
@@ -1134,8 +1359,9 @@ class ProviderConnectionFlowTest {
         /** Runs right before renewed Twitch tokens are kept. */
         var onKeep: (() -> Unit)? = null
 
+        val scope = CoroutineScope(StandardTestDispatcher(scheduler) + SupervisorJob())
+
         init {
-            val scope = CoroutineScope(StandardTestDispatcher(scheduler) + SupervisorJob())
             scope.launch { vm.destinationMessages.collect { messages += it } }
             scope.launch { vm.restoreDestinations(manual, tokens.accountsLoadedSuccessfully) }
             scheduler.advanceUntilIdle()
@@ -1162,6 +1388,7 @@ class ProviderConnectionFlowTest {
         /** Presses Disconnect, revoking as MainActivity does; [revocation], as set now, gates it. */
         fun disconnect(provider: StreamingProvider): Job? {
             val gate = revocation
+            val error = revokeError
             return startProviderDisconnect(vm, tokens, provider) { account ->
                 revoked += account
                 val client = twitch
@@ -1185,7 +1412,7 @@ class ProviderConnectionFlowTest {
                         false
                     }
                 } else {
-                    revokeError?.let { throw it }
+                    error?.let { throw it }
                     gate?.await() ?: true
                 }
             }
@@ -1241,6 +1468,17 @@ class ProviderConnectionFlowTest {
         }
 
         override suspend fun clearEnabled(provider: StreamingProvider) = switches.clearEnabled(provider)
+    }
+
+    /** Waits until [thread] blocks on a monitor or ends, and returns which. */
+    private fun awaitBlockedOrDone(thread: Thread): Thread.State {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            val state = thread.state
+            if (state == Thread.State.BLOCKED || state == Thread.State.TERMINATED) return state
+            Thread.sleep(1)
+        }
+        return thread.state
     }
 
     private companion object {

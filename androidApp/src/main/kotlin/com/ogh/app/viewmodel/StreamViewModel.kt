@@ -85,6 +85,11 @@ class StreamViewModel(
      * saves nor cleans up.
      */
     private val signInAttempts = ConcurrentHashMap<StreamingProvider, String>()
+    /**
+     * Registers a change of [signInAttempts] in order with the account store's transitions; set by
+     * [orderSignInAttempts].
+     */
+    private var orderAttempt: (() -> Unit) -> Unit = { synchronized(signInAttempts) { it() } }
     /** The sign-in of each enabled provider destination when Go Live began preparing. */
     @Volatile
     private var preparedSignIns: Map<StreamingProvider, String> = emptyMap()
@@ -261,6 +266,16 @@ class StreamViewModel(
     }
 
     /**
+     * Runs each change of the current sign-in attempt through [order], which runs it in order with
+     * the account store's transitions ([com.ogh.app.oauth.TokenManager.withTransitionsOrdered]),
+     * so a Connect or Disconnect is ordered strictly before or after a save's final attempt check
+     * and commit. Call it with [attachAccounts].
+     */
+    fun orderSignInAttempts(order: (() -> Unit) -> Unit) {
+        orderAttempt = order
+    }
+
+    /**
      * Restores connected accounts without defaulting to on if preferences cannot be read. Runs
      * once per view model: on Activity recreation the list it already holds stays authoritative.
      *
@@ -377,7 +392,7 @@ class StreamViewModel(
     ): Job {
         // An attempt started before process death is unknown here; it is current unless a newer
         // Connect or a disconnect started since.
-        signInAttempts.putIfAbsent(provider, attemptId)
+        orderAttempt { signInAttempts.putIfAbsent(provider, attemptId) }
         val isCurrent = { signInAttempts[provider] == attemptId }
         return viewModelScope.launch {
             finishSignIn(provider, isCurrent, resolveAccount, saveAccount)
@@ -389,7 +404,7 @@ class StreamViewModel(
      * and returns its ID for [completeProviderSignIn].
      */
     fun beginProviderSignIn(provider: StreamingProvider): String =
-        UUID.randomUUID().toString().also { signInAttempts[provider] = it }
+        UUID.randomUUID().toString().also { orderAttempt { signInAttempts[provider] = it } }
 
     /** Whether [attemptId] is still the current sign-in attempt of [provider]. */
     fun isCurrentSignIn(provider: StreamingProvider, attemptId: String): Boolean =
@@ -481,6 +496,39 @@ class StreamViewModel(
         removeProviderDestination(provider, signInId, revoke, forgetAccount)
         // A removal that could not be committed can still drop the account from memory.
         dropDestinationsWithoutAccount()
+        // A stored state read again during the attempt can bring an account back.
+        restoreRecoveredDestinations()
+    }
+
+    /**
+     * Adds the destination of each provider whose stored account has none, such as one whose
+     * stored state could not be read at startup and was read again since. Its row follows the
+     * switch saved for that sign-in, starts on without one like any restored account, and stays
+     * off when the switches cannot be read. A session keeps its list; this runs again once
+     * configuration unlocks.
+     */
+    suspend fun restoreRecoveredDestinations() {
+        val restored = providerPreferenceLock.withLock {
+            if (!destinationsRestored) return
+            if (_streamState.value.locksConfiguration) return@withLock false
+            val recovered = StreamingProvider.entries.mapNotNull { provider ->
+                val signInId = storedSignIn(provider) ?: return@mapNotNull null
+                val shown = destinationRepository.destinations.value.any { providerOf(it.type) == provider }
+                if (shown || provider in disconnectingProviders) null else provider to signInId
+            }
+            if (recovered.isEmpty()) return@withLock true
+            val choices = loadProviderChoices()
+            for ((provider, signInId) in recovered) {
+                val enabled = choices != null && choices[provider]?.takeIf { it.signInId == signInId }?.enabled ?: true
+                shownSignIns[provider] = signInId
+                destinationRepository.addProviderDestination(provider, enabled = enabled)
+            }
+            true
+        }
+        if (!restored) {
+            _streamState.first { !it.locksConfiguration }
+            restoreRecoveredDestinations()
+        }
     }
 
     /**
@@ -513,6 +561,7 @@ class StreamViewModel(
                 earlierRemovals -= provider
                 finishingRemovals -= provider
             }
+            restoreRecoveredDestinations()
         }
     }
 
@@ -562,7 +611,7 @@ class StreamViewModel(
                     disconnectingProviders += provider
                     // A sign-in started before the disconnect must not save, even one restored
                     // after process death, so its attempt is replaced rather than forgotten.
-                    signInAttempts[provider] = "disconnected:${UUID.randomUUID()}"
+                    orderAttempt { signInAttempts[provider] = "disconnected:${UUID.randomUUID()}" }
                     true
                 }
             }

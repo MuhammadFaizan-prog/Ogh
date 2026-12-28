@@ -12,10 +12,12 @@ import kotlin.test.fail
 
 /**
  * Model-based test of the account store. Each seed runs a random sequence, for both providers,
- * of sign-ins (current or superseded), refreshes, switch changes, Disconnects whose revocation
- * runs while other steps interleave (with Twitch token renewal), restarts, unreadable states,
- * and storage failures injected into any write: a failed commit, two failed commits, a thrown
- * write, and a failed commit whose restore throws. After every step it checks the invariants:
+ * of sign-ins (current or superseded, with a Connect registered on another thread inside the save's
+ * transition), refreshes, switch changes, Disconnects whose revocation runs while other steps
+ * interleave (with Twitch token renewal, and revocations Twitch could not confirm), acknowledged
+ * warnings, restarts, unreadable states, and storage failures injected into any write: a failed
+ * commit, two failed commits, a thrown write, and a failed commit whose restore throws. After
+ * every step it checks the invariants:
  *
  * 1. At most one sign-in per provider is the account, and it is the newest successful sign-in,
  *    unless it was removed since, or a write whose result is unknown made it a pending removal.
@@ -26,7 +28,11 @@ import kotlin.test.fail
  * 5. A switch is only ever bound to the account's sign-in.
  * 6. A restart from what is on disk publishes the same state.
  *
- * and that finishing a Disconnect touches only the sign-in it captured when it was pressed.
+ * and that finishing a Disconnect touches only the sign-in it captured when it was pressed; that a
+ * Connect never registers inside a transition, so a stored sign-in's attempt was current when its
+ * commit ended; that a sign-in whose refresh token was exchanged and whose renewed tokens were never
+ * stored fails closed until they are, and an unconfirmed revocation stays stored, across restarts
+ * and failed writes, and is never removed, until acknowledged.
  * Invariant 4, the session's destination list, is checked by the view model's model test.
  * A failing seed is reproduced by running [runSeed] with it.
  */
@@ -55,6 +61,10 @@ class TokenStoreModelTest {
         val everStored = mutableMapOf<String, StreamingProvider>()
         val removed = mutableSetOf<String>()
         val inFlight = mutableListOf<Removal>()
+        /** Sign-ins whose refresh token was exchanged and whose renewed tokens are not stored. */
+        val failClosed = mutableSetOf<String>()
+        /** Sign-ins whose unconfirmed revocation was stored and not acknowledged. */
+        val marked = mutableSetOf<String>()
         var unreadableSteps = 0
         var counter = 0
         val trace = mutableListOf<String>()
@@ -92,18 +102,55 @@ class TokenStoreModelTest {
             val before = StreamingProvider.entries.associateWith { tokens.stateOf(it) }
             when (val action = random.nextInt(100)) {
                 in 0..24 -> {
-                    // Sometimes the same channel signs in again, which hands the account over.
-                    val sameChannel = tokens.getAccount(provider)?.takeIf { random.nextInt(4) == 0 }
+                    // Sometimes the same channel as a stored sign-in, the account or a pending
+                    // removal, signs in again, which hands every sign-in of that channel over.
+                    val stored = tokens.stateOf(provider).signIns
+                    val sameChannel = stored.takeIf { it.isNotEmpty() && random.nextInt(4) == 0 }
+                        ?.let { it[random.nextInt(it.size)].account }
                     val signIn = account(provider).copy(channelId = sameChannel?.channelId ?: "channel-$counter")
                     val current = random.nextInt(6) != 0
+                    var pressed = false
+                    var press: Thread? = null
+                    var pressState: Thread.State? = null
+                    var pressSawStored = false
+                    // Sometimes a Connect is registered on another thread inside the transition:
+                    // after the change is reduced and checked, or as the commit starts.
+                    val pressAt = random.nextInt(6)
+                    val pressNow: () -> Unit = {
+                        press = Thread {
+                            tokens.withTransitionsOrdered {
+                                pressed = true
+                                pressSawStored = tokens.stateOf(provider).active == signIn.signInId
+                            }
+                        }.apply { start() }
+                        pressState = awaitBlockedOrDone(press!!)
+                    }
                     injectFailure()
-                    val saved = tokens.saveNewSignIn(signIn) { current }
+                    when (pressAt) {
+                        0 -> tokens.afterChange = { tokens.afterChange = {}; pressNow() }
+                        1 -> {
+                            val failing = disk
+                            val inner = failing.beforeCommit
+                            failing.beforeCommit = { failing.beforeCommit = inner; pressNow(); inner?.invoke() }
+                        }
+                    }
+                    val saved = tokens.saveNewSignIn(signIn) { current && !pressed }
+                    tokens.afterChange = {}
                     clearFailures()
-                    trace += "$step sign in ${provider.name} ${signIn.signInId} current=$current saved=$saved"
+                    press?.join(5_000)
+                    trace += "$step sign in ${provider.name} ${signIn.signInId} current=$current press=$pressAt saved=$saved"
                     check(!saved || current) { "a superseded sign-in was stored" }
+                    if (press != null) {
+                        check(pressState == Thread.State.BLOCKED) { "a Connect registered inside a transition" }
+                        check(!saved || pressSawStored) { "a sign-in was stored after a Connect registered" }
+                    }
                     if (saved) {
-                        // A same-channel account is handed over to the new sign-in.
-                        sameChannel?.let { removed += it.signInId }
+                        // A same-channel account is handed over to the new sign-in, with its
+                        // unconfirmed revocation.
+                        val handedOver = stored.filter { sameChannel != null && it.account.channelId == sameChannel.channelId }
+                        removed += handedOver.map { it.signInId }
+                        if (handedOver.any { marked.remove(it.signInId) }) marked += signIn.signInId
+                        handedOver.forEach { failClosed -= it.signInId }
                         latest[provider] = signIn.signInId
                         mayHaveLostAccount -= provider
                     }
@@ -115,6 +162,8 @@ class TokenStoreModelTest {
                         val refreshed = active.copy(accessToken = "${active.accessToken}+", expiresAtMs = active.expiresAtMs + 1)
                         val saved = tokens.replaceIfSameSignIn(refreshed)
                         clearFailures()
+                        // Refreshed tokens are stored, so nothing renewed is lost any more.
+                        if (saved) failClosed -= active.signInId
                         trace += "$step refresh ${provider.name} saved=$saved"
                     }
                 }
@@ -151,12 +200,24 @@ class TokenStoreModelTest {
                             clearFailures()
                             if (!began) {
                                 revoked = false
+                            } else if (random.nextInt(3) == 0) {
+                                // The exchange's renewed tokens are lost, as by process death,
+                                // and Twitch rejects the refresh token: not confirmed.
+                                failClosed += id
+                                injectFailure()
+                                val stored = tokens.markRevocationUnconfirmed(provider, id)
+                                clearFailures()
+                                if (stored) marked += id
+                                revoked = false
+                                trace += "$step ${provider.name} $id revocation unconfirmed, stored=$stored"
                             } else {
+                                failClosed += id
                                 val renewed = account(provider).copy(signInId = id)
                                 injectFailure()
                                 val kept = tokens.retainRotatedTokens(renewed)
                                 clearFailures()
                                 if (!kept) revoked = false
+                                if (kept) failClosed -= id
                                 // Kept means stored, so a failed revocation can be retried with them.
                                 if (kept) {
                                     check(tokens.tokensToRevoke(provider, id) == renewed) { "renewed tokens of $id not kept" }
@@ -182,6 +243,7 @@ class TokenStoreModelTest {
                             result
                         }
                         trace += "$step finish removal ${provider.name} $id revoked=$revoked done=$done"
+                        check(!done || id !in marked) { "unconfirmed revocation of $id removed before acknowledged" }
                         if (done) {
                             removed += id
                             if (latest[provider] == id) latest[provider] = null
@@ -200,7 +262,21 @@ class TokenStoreModelTest {
                         }
                     }
                 }
-                in 80..89 -> {
+                in 80..83 -> {
+                    // The user acknowledges the warning about an unconfirmed revocation.
+                    val acknowledging = tokens.stateOf(provider).unconfirmedRevocations.map { it.signInId }
+                    if (acknowledging.isNotEmpty()) {
+                        injectFailure()
+                        val done = tokens.acknowledgeUnconfirmedRevocations(provider)
+                        clearFailures()
+                        trace += "$step acknowledge ${provider.name} $acknowledging done=$done"
+                        if (done) {
+                            marked -= acknowledging.toSet()
+                            failClosed -= acknowledging.toSet()
+                        }
+                    }
+                }
+                in 84..89 -> {
                     trace += "$step restart"
                     inFlight.clear()
                     if (tokens.hasUncertainState) {
@@ -255,6 +331,25 @@ class TokenStoreModelTest {
                 check(tokens.pendingRemovalsOf(p).none { it.signInId == state.active }) { "${p.name} account listed as pending" }
                 // 5
                 check(state.switch == null || state.switch.signInId == state.active) { "${p.name} switch bound to ${state.switch}" }
+                // Renewals and unconfirmed revocations fail closed until stored or acknowledged.
+                if (!unreadable || "provider_state_${p.name}" !in disk.unreadable) {
+                    for (record in state.signIns) {
+                        if (record.signInId in failClosed) {
+                            check(record.renewalStarted || record.revocationUnconfirmed) { "${record.signInId} no longer fails closed" }
+                        }
+                        if (record.signInId in marked) {
+                            check(record.revocationUnconfirmed) { "unconfirmed revocation of ${record.signInId} lost" }
+                            if (!tokens.hasUncertainState && !unreadable) {
+                                check(readable.stateOf(p).record(record.signInId)?.revocationUnconfirmed == true) {
+                                    "unconfirmed revocation of ${record.signInId} not on disk"
+                                }
+                            }
+                        }
+                    }
+                    check((p in tokens.unconfirmedRevocations.value) == state.unconfirmedRevocations.isNotEmpty()) {
+                        "${p.name} published unconfirmed revocations differ from its state"
+                    }
+                }
             }
             // 3
             for ((id, p) in everStored) {
@@ -283,5 +378,16 @@ class TokenStoreModelTest {
         const val SEEDS = 400
         const val STEPS = 80
         val REGRESSION_SEEDS = longArrayOf()
+    }
+
+    /** Waits until [thread] blocks on a monitor or ends, and returns which. */
+    private fun awaitBlockedOrDone(thread: Thread): Thread.State {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (System.nanoTime() < deadline) {
+            val state = thread.state
+            if (state == Thread.State.BLOCKED || state == Thread.State.TERMINATED) return state
+            Thread.sleep(1)
+        }
+        return thread.state
     }
 }
