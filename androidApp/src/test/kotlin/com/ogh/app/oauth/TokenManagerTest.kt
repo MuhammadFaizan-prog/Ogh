@@ -164,7 +164,7 @@ class TokenManagerTest {
 
         // Not a usable account, but still a pending removal that can be retried in this process.
         assertNull(tokens.getAccount(StreamingProvider.YOUTUBE))
-        assertEquals(account.signInId, tokens.pendingRemoval(StreamingProvider.YOUTUBE))
+        assertEquals(PendingRemoval(account.signInId, null), tokens.pendingRemoval(StreamingProvider.YOUTUBE))
         assertTrue(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, account.signInId))
         assertNull(tokens.pendingRemoval(StreamingProvider.YOUTUBE))
         assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
@@ -172,10 +172,11 @@ class TokenManagerTest {
 
     /**
      * Review architecture finding (77417cb): a replacement whose save and recovery fail drops the
-     * earlier account from memory; its removal stays pending until confirmed on disk.
+     * earlier account from memory. Nobody revoked it, so its removal stays pending with its tokens
+     * until it is disconnected, even once a commit confirms the removal on disk.
      */
     @Test
-    fun failedReplacement_leavesTheEarlierSignInPendingRemoval() = runTest {
+    fun failedReplacement_keepsTheEarlierSignInsTokensUntilItIsDisconnected() = runTest {
         val disk = FakeTokenStorage()
         val tokens = tokenManager(disk)
         val earlier = ProviderAccount(StreamingProvider.YOUTUBE, "a1", "r1", 1L)
@@ -184,61 +185,44 @@ class TokenManagerTest {
         disk.commitsToFail = 3
         assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.YOUTUBE, "a2", "r2", 1L)))
         assertNull(tokens.getAccount(StreamingProvider.YOUTUBE))
-        assertEquals(earlier.signInId, tokens.pendingRemoval(StreamingProvider.YOUTUBE))
+        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.YOUTUBE))
+
+        // An unrelated commit confirms the removal on disk but keeps the tokens to revoke.
+        assertTrue(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "t", "tr", 1L)))
+        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
+        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.YOUTUBE))
 
         disk.commitsToFail = 1
         assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, earlier.signInId))
+        assertEquals(earlier, tokens.pendingRemoval(StreamingProvider.YOUTUBE)?.accountToRevoke)
         assertTrue(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, earlier.signInId))
+        assertNull(tokens.pendingRemoval(StreamingProvider.YOUTUBE))
         assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
     }
 
+    /** Known gap (a226ed8): a replacement whose rollback fails but whose drop commits lost the old tokens. */
+    @Test
+    fun droppedReplacement_keepsTheEarlierSignInsTokens() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
+        assertTrue(tokens.saveNewSignIn(earlier))
+
+        disk.commitsToFail = 2
+        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a2", "r2", 1L)))
+
+        assertNull(tokens.getAccount(StreamingProvider.TWITCH))
+        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
+        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.TWITCH))
+
+        // A new sign-in of the provider replaces it like any earlier account.
+        val next = ProviderAccount(StreamingProvider.TWITCH, "a3", "r3", 1L)
+        assertTrue(tokens.saveNewSignIn(next))
+        assertNull(tokens.pendingRemoval(StreamingProvider.TWITCH))
+        assertEquals(next, tokens.getAccount(StreamingProvider.TWITCH))
+    }
+
     private fun TestScope.tokenManager(disk: FakeTokenStorage) =
-        TokenManager(disk, StandardTestDispatcher(testScheduler), SilentLog)
+        TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog)
 
-    /**
-     * Models Android's SharedPreferences: every edit is applied in memory first, even when its
-     * commit then fails, and each successful commit writes the whole in-memory state to disk.
-     * [restarted] is a new process reading only what reached disk.
-     */
-    private class FakeTokenStorage(onDisk: Map<String, String> = emptyMap()) : TokenStorage {
-        private val disk = onDisk.toMutableMap()
-        private val memory = onDisk.toMutableMap()
-        var failEncryption = false
-        /** How many of the next commits fail. */
-        var commitsToFail = 0
-
-        fun restarted() = FakeTokenStorage(disk)
-
-        fun keys(): Set<String> = disk.keys
-
-        override fun writeAll(values: Map<String, String?>): Boolean {
-            if (failEncryption) throw IllegalStateException("Test encryption error")
-            for ((name, value) in values) {
-                if (value == null) memory.remove(name) else memory[name] = value
-            }
-            return commit()
-        }
-
-        override fun read(name: String): String? = memory[name]
-
-        override fun removeAll(names: List<String>): Boolean {
-            names.forEach(memory::remove)
-            return commit()
-        }
-
-        private fun commit(): Boolean {
-            if (commitsToFail > 0) {
-                commitsToFail -= 1
-                return false
-            }
-            disk.clear()
-            disk.putAll(memory)
-            return true
-        }
-    }
-
-    private object SilentLog : TokenLog {
-        override fun info(message: String) = Unit
-        override fun error(message: String, error: Throwable) = Unit
-    }
 }

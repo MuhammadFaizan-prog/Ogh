@@ -9,6 +9,7 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 
 class TwitchDeviceAuthClientTest {
@@ -105,13 +106,62 @@ class TwitchDeviceAuthClientTest {
     fun revoke_usesClientIdAndTokenWithoutASecret() {
         server.enqueue(MockResponse().setResponseCode(200))
 
-        client.revoke("public-client", "access-token")
+        client.revokeAccount("public-client", twitchAccount())
 
         val request = server.takeRequest()
         assertEquals("/revoke", request.path)
         val body = request.body.readUtf8()
         assertEquals("client_id=public-client&token=access-token", body)
         assertFalse("client_secret" in body)
+        assertEquals(1, server.requestCount)
+    }
+
+    /** An expired access token is renewed so the grant behind its refresh token is revoked too. */
+    @Test
+    fun revoke_renewsAnInvalidAccessTokenAndRevokesTheNewOne() {
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(jsonResponse(REFRESHED_TOKEN))
+        server.enqueue(MockResponse().setResponseCode(200))
+
+        client.revokeAccount("public-client", twitchAccount())
+
+        assertEquals("client_id=public-client&token=access-token", server.takeRequest().body.readUtf8())
+        val refresh = server.takeRequest()
+        assertEquals("/token", refresh.path)
+        assertEquals(
+            "client_id=public-client&grant_type=refresh_token&refresh_token=refresh-token",
+            refresh.body.readUtf8(),
+        )
+        assertEquals("client_id=public-client&token=new-access-token", server.takeRequest().body.readUtf8())
+    }
+
+    /**
+     * A retried disconnect, or one after a restart that reloaded an account whose revocation
+     * succeeded, finds both tokens rejected: nothing is left to revoke, so removal can go ahead.
+     */
+    @Test
+    fun revoke_treatsRejectedAccessAndRefreshTokensAsRevoked() {
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(jsonResponse(INVALID_REFRESH_TOKEN).setResponseCode(400))
+
+        client.revokeAccount("public-client", twitchAccount())
+
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun revoke_otherFailuresStillFail() {
+        server.enqueue(jsonResponse("""{"status":404,"message":"client does not exist"}""").setResponseCode(404))
+        assertFailsWith<TwitchAuthException> { client.revokeAccount("public-client", twitchAccount()) }
+
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(MockResponse().setResponseCode(503))
+        assertFailsWith<TwitchAuthException> { client.revokeAccount("public-client", twitchAccount()) }
+
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(jsonResponse(REFRESHED_TOKEN))
+        server.enqueue(MockResponse().setResponseCode(500))
+        assertFailsWith<TwitchAuthException> { client.revokeAccount("public-client", twitchAccount()) }
     }
 
     private fun twitchAccount() = ProviderAccount(
@@ -144,6 +194,11 @@ class TwitchDeviceAuthClientTest {
               "refresh_token": "refresh-token",
               "token_type": "bearer"
             }
+        """
+        const val INVALID_TOKEN = """{"status":400,"message":"Invalid token"}"""
+        const val INVALID_REFRESH_TOKEN = """{"status":400,"message":"Invalid refresh token"}"""
+        const val REFRESHED_TOKEN = """
+            {"access_token":"new-access-token","expires_in":3600,"refresh_token":"new-refresh-token"}
         """
         const val USER_RESPONSE = """
             {"data":[{"id":"42","display_name":"Streamer"}]}

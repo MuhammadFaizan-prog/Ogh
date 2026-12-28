@@ -180,7 +180,10 @@ the old record may remain, so disconnection fails and keeps the saved switch,
 and Platforms keeps offering Disconnect for that sign-in until a retry, or any
 later successful commit, confirms the removal. An account that left memory
 during disconnection is treated the same way: its switch is cleared only once
-removal of that sign-in is confirmed.
+removal of that sign-in is confirmed. When a failed write, such as a
+replacement sign-in, drops an earlier account that was never revoked, Ogh keeps
+that account's tokens in memory and Platforms offers Disconnect for it, which
+revokes them before finishing the removal.
 When storage drops an account, its destination is removed once configuration
 unlocks, keeping its saved switch. Sign-in
 completion (token exchange result, YouTube channel lookup, Twitch approval
@@ -189,7 +192,10 @@ result when the activity is recreated meanwhile. A sign-in attempt starts
 when Connect is pressed, and only the latest attempt of a provider completes: a
 later Connect or a disconnect supersedes an earlier pending attempt, whatever
 order their authorizations return in, which then neither saves its account nor
-revokes it after a failed lookup. A pending YouTube attempt is kept across
+revokes it after a failed lookup. A Connect pressed while an earlier sign-in is
+being written supersedes it too: the attempt is checked again once the record
+is on disk, before the account is used, and the earlier record is written back
+otherwise. A pending YouTube attempt is kept across
 activity recreation and adopted after process death unless a newer one began. A YouTube sign-in is
 stored only after its channel lookup succeeds, so a failed lookup leaves any
 earlier account untouched. Go Live uses only the sign-in each enabled provider
@@ -212,9 +218,14 @@ switch unchanged and display an error until a switch is saved, which also
 clears a preference read error. Nothing changes the saved choice during
 revocation. Revocation holds up Go Live only while that provider's destination
 is enabled. If a new sign-in replaces the account during revocation, the new
-account keeps its credentials and destination. Successful disconnection removes the account and
+account keeps its credentials and destination. If Go Live starts during
+revocation, the disconnect still removes the account and its switch when it
+finishes, but the session keeps its destination list; the row is removed once
+the session ends. Successful disconnection removes the account and
 destination before clearing the switch. Google's `invalid_token` answer counts
-as revoked. If cleanup fails, Ogh warns the user and retries on startup for
+as revoked. When Twitch rejects the access token, Ogh renews it with the
+refresh token and revokes the new one; when Twitch rejects the refresh token
+too, the account counts as revoked. If cleanup fails, Ogh warns the user and retries on startup for
 confirmed disconnected accounts; a choice saved for a replaced sign-in is also
 removed on startup.
 

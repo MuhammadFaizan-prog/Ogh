@@ -22,16 +22,16 @@ class GoogleTokenRevoker(
 
         httpClient.newCall(request).execute().use { response ->
             // An already invalid token leaves nothing to revoke, so local cleanup can go ahead.
-            if (response.code == 400 && errorCode(response.body?.string()) == INVALID_TOKEN) return
+            if (response.code == 400 && errorCode(response.body.string()) == INVALID_TOKEN) return
             if (!response.isSuccessful) {
                 throw GoogleRevocationException(response.code)
             }
         }
     }
 
-    private fun errorCode(body: String?): String? =
+    private fun errorCode(body: String): String? =
         try {
-            body?.let { JSONObject(it).optString("error").ifEmpty { null } }
+            JSONObject(body).optString("error").ifEmpty { null }
         } catch (_: JSONException) {
             null
         }

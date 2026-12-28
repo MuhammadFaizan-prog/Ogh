@@ -1054,7 +1054,7 @@ class StreamViewModelTest {
                     StreamingProvider.TWITCH,
                     attemptId = vm.beginProviderSignIn(StreamingProvider.TWITCH),
                     resolveAccount = { approval.await() },
-                    saveAccount = { account -> accounts.signIns[account.provider] = account.signInId; true },
+                    saveAccount = { account, _ -> accounts.signIns[account.provider] = account.signInId; true },
                 )
             }
             runCurrent()
@@ -1087,7 +1087,7 @@ class StreamViewModelTest {
                     StreamingProvider.YOUTUBE,
                     attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                     resolveAccount = { lookup.await() },
-                    saveAccount = { error("A failed lookup stores nothing") },
+                    saveAccount = { _, _ -> error("A failed lookup stores nothing") },
                 )
             }
             runCurrent()
@@ -1103,7 +1103,7 @@ class StreamViewModelTest {
                 StreamingProvider.YOUTUBE,
                 attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                 resolveAccount = { ProviderAccount(StreamingProvider.YOUTUBE, "access", "refresh", 1L) },
-                saveAccount = { false },
+                saveAccount = { _, _ -> false },
             )
             advanceUntilIdle()
             assertTrue(vm.destinationRepository.destinations.value.isEmpty())
@@ -1163,7 +1163,7 @@ class StreamViewModelTest {
             val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
             vm.restoreDestinations(emptyList())
             val saved = mutableListOf<ProviderAccount>()
-            val save: suspend (ProviderAccount) -> Boolean = { account ->
+            val save: suspend (ProviderAccount, () -> Boolean) -> Boolean = { account, _ ->
                 saved += account
                 accounts.signIns[account.provider] = account.signInId
                 true
@@ -1222,7 +1222,7 @@ class StreamViewModelTest {
                 StreamingProvider.YOUTUBE,
                 attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                 resolveAccount = { lookup.await() },
-                saveAccount = { error("A superseded attempt saves nothing") },
+                saveAccount = { _, _ -> error("A superseded attempt saves nothing") },
             )
             runCurrent()
             assertTrue(
@@ -1249,7 +1249,7 @@ class StreamViewModelTest {
                     earlierWasCurrent = isCurrent()
                     throw IOException("Earlier lookup failed")
                 },
-                saveAccount = { error("A failed lookup stores nothing") },
+                saveAccount = { _, _ -> error("A failed lookup stores nothing") },
             )
             runCurrent()
             val newer = CompletableDeferred<Unit>()
@@ -1262,7 +1262,7 @@ class StreamViewModelTest {
                     newerWasCurrent = isCurrent()
                     throw IOException("Could not load the YouTube channel")
                 },
-                saveAccount = { error("A failed lookup stores nothing") },
+                saveAccount = { _, _ -> error("A failed lookup stores nothing") },
             )
             runCurrent()
             failing.complete(Unit)
@@ -1461,7 +1461,7 @@ class StreamViewModelTest {
             val vm = StreamViewModel(providerSettings = FakeProviderSettings()).withAccounts(accounts)
             vm.restoreDestinations(emptyList())
             val saved = mutableListOf<ProviderAccount>()
-            val save: suspend (ProviderAccount) -> Boolean = { account ->
+            val save: suspend (ProviderAccount, () -> Boolean) -> Boolean = { account, _ ->
                 saved += account
                 accounts.signIns[account.provider] = account.signInId
                 true
@@ -1511,15 +1511,26 @@ class StreamViewModelTest {
         }
     }
 
-    /** Review comment outside the diff (77417cb): an interrupted preparation says so. */
+    /**
+     * Review comment outside the diff (77417cb): preparation cut short by cancellation is not
+     * reported as a failure, and does not leave the configuration locked.
+     */
     @Test
-    fun preparationFailureMessage_reportsInterruptionAndKeepsOtherMessages() {
-        assertEquals(
-            "Stream preparation was interrupted. Go Live again.",
-            preparationFailureMessage(kotlinx.coroutines.CancellationException("Job was cancelled")),
-        )
-        assertEquals("Reconnect Twitch before going live", preparationFailureMessage(IllegalStateException("Reconnect Twitch before going live")))
-        assertEquals("Could not prepare connected accounts", preparationFailureMessage(IllegalStateException()))
+    fun preparationInterrupted_returnsToIdleWithoutAnError() {
+        val vm = StreamViewModel()
+        vm.addDestination("Manual", "rtmp://example.com/live", "key")
+        assertTrue(vm.beginPreparing())
+
+        vm.preparationInterrupted()
+
+        assertEquals(StreamState.IDLE, vm.streamState.value)
+        assertFalse(vm.streamState.value.locksConfiguration)
+        assertEquals("Stream preparation was interrupted. Go Live again.", vm.statusMessage.value)
+
+        // Only a preparation can be interrupted.
+        vm.onConnectionSuccess()
+        vm.preparationInterrupted()
+        assertEquals(StreamState.STREAMING, vm.streamState.value)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

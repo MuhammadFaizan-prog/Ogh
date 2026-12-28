@@ -39,14 +39,7 @@ class TwitchDeviceAuthClient(
         require(account.provider == StreamingProvider.TWITCH) { "A Twitch account is required" }
         val refreshToken = account.refreshToken
             ?: throw TwitchAuthException("Reconnect Twitch to renew access")
-        val body = FormBody.Builder()
-            .add("client_id", clientId)
-            .add("grant_type", "refresh_token")
-            .add("refresh_token", refreshToken)
-            .build()
-        val result = execute(
-            Request.Builder().url("$identityBaseUrl/token").post(body).build(),
-        )
+        val result = requestRefresh(clientId, refreshToken)
         if (result.code !in 200..299) {
             throw TwitchAuthException("Reconnect Twitch to renew access")
         }
@@ -57,18 +50,42 @@ class TwitchDeviceAuthClient(
         )
     }
 
-    /** Revokes a Twitch access token before its local copy is removed. */
-    fun revoke(clientId: String, accessToken: String) {
+    /**
+     * Revokes the Twitch grant of [account] before its local copy is removed.
+     *
+     * Twitch answers 400 "Invalid token" for an access token it no longer accepts, such as an
+     * expired one or one revoked by an earlier attempt. Its refresh token can still be live, so it
+     * is exchanged and the new access token revoked; when Twitch rejects the refresh token too, no
+     * grant is left and the account counts as revoked. Other failures throw.
+     */
+    fun revokeAccount(clientId: String, account: ProviderAccount) {
+        val first = requestRevoke(clientId, account.accessToken)
+        if (first.code in 200..299) return
+        if (!first.hasMessage(400, "Invalid token")) throw TwitchAuthException("Could not revoke Twitch access")
+        val refreshToken = account.refreshToken ?: return
+        val refreshed = requestRefresh(clientId, refreshToken)
+        if (refreshed.hasMessage(400, "Invalid refresh token")) return
+        if (refreshed.code !in 200..299) throw TwitchAuthException("Could not revoke Twitch access")
+        if (requestRevoke(clientId, refreshed.json.getString("access_token")).code !in 200..299) {
+            throw TwitchAuthException("Could not revoke Twitch access")
+        }
+    }
+
+    private fun requestRevoke(clientId: String, accessToken: String): TwitchResponse {
         val body = FormBody.Builder()
             .add("client_id", clientId)
             .add("token", accessToken)
             .build()
-        val result = execute(
-            Request.Builder().url("$identityBaseUrl/revoke").post(body).build(),
-        )
-        if (result.code !in 200..299) {
-            throw TwitchAuthException("Could not revoke Twitch access")
-        }
+        return execute(Request.Builder().url("$identityBaseUrl/revoke").post(body).build())
+    }
+
+    private fun requestRefresh(clientId: String, refreshToken: String): TwitchResponse {
+        val body = FormBody.Builder()
+            .add("client_id", clientId)
+            .add("grant_type", "refresh_token")
+            .add("refresh_token", refreshToken)
+            .build()
+        return execute(Request.Builder().url("$identityBaseUrl/token").post(body).build())
     }
 
     /** Starts device authorization and returns the code the user must approve. */
@@ -214,7 +231,10 @@ private data class TwitchToken(
 
 private data class TwitchUser(val id: String, val displayName: String)
 
-private data class TwitchResponse(val code: Int, val json: JSONObject)
+private data class TwitchResponse(val code: Int, val json: JSONObject) {
+    fun hasMessage(status: Int, message: String): Boolean =
+        code == status && json.optString("message").equals(message, ignoreCase = true)
+}
 
 /** A classified Twitch authorization failure safe to display to the user. */
 class TwitchAuthException(message: String) : Exception(message)

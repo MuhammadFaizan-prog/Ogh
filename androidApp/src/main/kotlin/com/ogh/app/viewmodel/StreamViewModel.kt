@@ -75,6 +75,7 @@ class StreamViewModel(
      */
     private val connectionsAfterSession = mutableMapOf<StreamingProvider, String>()
     private var connectionsAfterSessionJob: Job? = null
+    private var dropAfterSessionJob: Job? = null
     /**
      * The current sign-in attempt of each provider, started when Connect is pressed. A newer
      * Connect or a disconnect replaces it, so an earlier attempt that finishes later neither
@@ -356,7 +357,9 @@ class StreamViewModel(
      * result through [destinationMessages] even when the Activity that started it is destroyed.
      * [resolveAccount] waits for the new sign-in's account, such as a YouTube channel lookup or a
      * Twitch approval, and throws with a message for the user when it fails. [saveAccount]
-     * stores it; a new Activity reads the stored account from the process-wide store.
+     * stores it only while the check it receives still holds when the write commits, so a
+     * Connect pressed during the write supersedes it too; a new Activity reads the stored account
+     * from the process-wide store.
      *
      * [attemptId] comes from [beginProviderSignIn] when Connect was pressed, and stays current
      * until a newer Connect or a disconnect of [provider]. [resolveAccount] receives a check of
@@ -367,7 +370,7 @@ class StreamViewModel(
         provider: StreamingProvider,
         attemptId: String,
         resolveAccount: suspend (isCurrent: () -> Boolean) -> ProviderAccount,
-        saveAccount: suspend (ProviderAccount) -> Boolean,
+        saveAccount: suspend (ProviderAccount, isCurrent: () -> Boolean) -> Boolean,
     ): Job {
         // An attempt started before process death is unknown here; it is current unless a newer
         // Connect or a disconnect started since.
@@ -389,7 +392,7 @@ class StreamViewModel(
         provider: StreamingProvider,
         isCurrent: () -> Boolean,
         resolveAccount: suspend (isCurrent: () -> Boolean) -> ProviderAccount,
-        saveAccount: suspend (ProviderAccount) -> Boolean,
+        saveAccount: suspend (ProviderAccount, isCurrent: () -> Boolean) -> Boolean,
     ) {
         val account = try {
             resolveAccount(isCurrent)
@@ -399,12 +402,15 @@ class StreamViewModel(
             if (isCurrent()) destinationNotices.trySend(e.message ?: "${provider.displayName} authentication failed")
             return
         }
-        // Checked under the lock that starts a disconnect, so none can begin before the save.
+        // Held under the lock that starts a disconnect, so none can begin before the save; a newer
+        // Connect needs no lock, so the save checks again as it commits.
         val saved = providerPreferenceLock.withLock {
             if (!isCurrent()) return
-            saveAccount(account)
+            saveAccount(account, isCurrent)
         }
         if (!saved) {
+            // A sign-in superseded while it was being written is not kept and reports nothing.
+            if (!isCurrent()) return
             destinationNotices.trySend("Secure account storage is unavailable")
             // A failed save can drop the earlier account; its row goes with it.
             dropDestinationsWithoutAccount()
@@ -477,7 +483,8 @@ class StreamViewModel(
      * changed before revocation succeeds, so cancellation or process death keeps it.
      * [forgetAccount] removes the account only while [signInId] is still stored and returns
      * whether it did; when another sign-in replaced the account meanwhile, the replacement keeps
-     * its credentials and destination.
+     * its credentials and destination. When Go Live started during revocation, the session keeps
+     * its destination list, and the row is removed once the session ends.
      */
     suspend fun removeProviderDestination(
         provider: StreamingProvider,
@@ -524,8 +531,14 @@ class StreamViewModel(
                     return@withLock false
                 }
                 connectionsAfterSession -= provider
-                shownSignIns -= provider
-                destinationRepository.removeProviderDestination(provider)
+                if (_streamState.value.locksConfiguration) {
+                    // Go Live started during revocation, so the session keeps its list; this row
+                    // was off, and goes once the session ends.
+                    dropWhenSessionEnds()
+                } else {
+                    shownSignIns -= provider
+                    destinationRepository.removeProviderDestination(provider)
+                }
                 if (clearDisconnectedChoice(provider)) {
                     destinationNotices.trySend("Disconnected from ${provider.displayName}")
                 }
@@ -533,6 +546,15 @@ class StreamViewModel(
             }
         } finally {
             disconnectingProviders -= provider
+        }
+    }
+
+    /** Runs [dropDestinationsWithoutAccount] once configuration unlocks. */
+    private fun dropWhenSessionEnds() {
+        if (dropAfterSessionJob?.isActive == true) return
+        dropAfterSessionJob = viewModelScope.launch {
+            _streamState.first { !it.locksConfiguration }
+            dropDestinationsWithoutAccount()
         }
     }
 
@@ -693,6 +715,15 @@ class StreamViewModel(
         _destinationStatuses.value = emptyMap()
         providerEndpoints = emptyMap()
         providerEndpointSignIns = emptyMap()
+    }
+
+    /**
+     * Returns to idle when preparation was cut short without failing, such as when the Activity
+     * resolving provider endpoints is destroyed, so Go Live is offered again with no error.
+     */
+    fun preparationInterrupted() {
+        if (_streamState.value != StreamState.PREPARING) return
+        preparationFailed(PREPARATION_INTERRUPTED_MESSAGE, isError = false)
     }
 
     /**
@@ -991,6 +1022,7 @@ class StreamViewModel(
     private companion object {
         const val CONFIGURATION_LOCKED_MESSAGE = "Stop streaming to change setup."
         const val READY_MESSAGE = "Ready to stream"
+        const val PREPARATION_INTERRUPTED_MESSAGE = "Stream preparation was interrupted. Go Live again."
         const val PROVIDER_LOAD_ERROR =
             "Could not load provider destination settings. Provider destinations are off."
         val LOGGER: Logger = Logger.getLogger(StreamViewModel::class.java.name)
