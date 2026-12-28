@@ -2,14 +2,12 @@ package com.ogh.app.data
 
 import android.content.Context
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.ogh.shared.domain.AppSettings
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.StreamMetadata
-import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.VideoSettings
 import java.io.IOException
 import kotlinx.coroutines.flow.catch
@@ -25,23 +23,8 @@ interface AppSettingsStore {
     suspend fun save(settings: AppSettings)
 }
 
-/**
- * A saved provider switch and the sign-in it was set for, as
- * [com.ogh.shared.domain.ProviderAccount.signInId].
- */
-data class ProviderChoice(val signInId: String, val enabled: Boolean)
-
-/** Provider selection contains only independent, non-secret on/off preferences. */
-interface ProviderDestinationSettings {
-    /** Absent keys represent providers without a saved choice. */
-    suspend fun loadEnabled(): Map<StreamingProvider, ProviderChoice>
-    /** Saves the switch together with the sign-in it belongs to, in one write. */
-    suspend fun setEnabled(provider: StreamingProvider, signInId: String, enabled: Boolean)
-    suspend fun clearEnabled(provider: StreamingProvider)
-}
-
-/** Stores non-secret settings transactionally in DataStore. */
-class SettingsRepository(context: Context) : AppSettingsStore, ProviderDestinationSettings {
+/** Stores the complete immutable settings snapshot transactionally in DataStore. */
+class SettingsRepository(context: Context) : AppSettingsStore {
     private val dataStore = context.applicationContext.settingsDataStore
 
     override suspend fun load(): AppSettings = dataStore.data
@@ -60,39 +43,7 @@ class SettingsRepository(context: Context) : AppSettingsStore, ProviderDestinati
         }
     }
 
-    override suspend fun loadEnabled(): Map<StreamingProvider, ProviderChoice> {
-        val preferences = dataStore.data.first()
-        return StreamingProvider.entries.mapNotNull { provider ->
-            val enabled = preferences[providerEnabledKey(provider)] ?: return@mapNotNull null
-            val signInId = preferences[providerSignInKey(provider)] ?: return@mapNotNull null
-            provider to ProviderChoice(signInId, enabled)
-        }.toMap()
-    }
-
-    override suspend fun setEnabled(provider: StreamingProvider, signInId: String, enabled: Boolean) {
-        dataStore.edit {
-            it[providerEnabledKey(provider)] = enabled
-            it[providerSignInKey(provider)] = signInId
-        }
-    }
-
-    override suspend fun clearEnabled(provider: StreamingProvider) {
-        dataStore.edit {
-            it.remove(providerEnabledKey(provider))
-            it.remove(providerSignInKey(provider))
-        }
-    }
-
     private companion object {
-        fun providerEnabledKey(provider: StreamingProvider): Preferences.Key<Boolean> =
-            when (provider) {
-                StreamingProvider.YOUTUBE -> booleanPreferencesKey("youtube_destination_enabled")
-                StreamingProvider.TWITCH -> booleanPreferencesKey("twitch_destination_enabled")
-            }
-
-        fun providerSignInKey(provider: StreamingProvider): Preferences.Key<String> =
-            stringPreferencesKey("${provider.name.lowercase()}_destination_sign_in")
-
         val SETTINGS_JSON: Preferences.Key<String> = stringPreferencesKey("settings_json_v1")
     }
 }

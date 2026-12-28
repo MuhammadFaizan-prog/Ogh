@@ -165,9 +165,10 @@ relationship.
 ### Decision
 
 Store the complete non-secret `AppSettings` snapshot as versioned JSON in
-Preferences DataStore, with separate keys for each provider destination switch
-and the sign-in it belongs to. Store manual destination records and OAuth account fields
-as AES-256-GCM ciphertext using non-exportable Android Keystore keys. Retain
+Preferences DataStore. Store manual destination records, and each provider's
+account state (its sign-ins, and its destination switch with the sign-in it
+belongs to, as one value written in one commit), as AES-256-GCM ciphertext
+using non-exportable Android Keystore keys. Retain
 only a read URI for a custom pause document. Exclude application data from cloud
 backup and device transfer.
 

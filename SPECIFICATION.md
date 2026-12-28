@@ -169,87 +169,92 @@ the color dot in the Destinations list, where it fades while the destination is
 disabled, and in the Preview destination strip. A provider is either
 disconnected, in a connection operation, or connected with its locally retained
 account label.
-Connecting creates exactly one provider-managed destination. Each sign-in has
-its own random identifier, kept with the encrypted account record and unchanged
-by filling in channel details or refreshing tokens. Each account record change
-is written in one commit and used only once it is on disk; after a failed
-commit the previous record is written back, and if that also fails the record
-is removed, so a failed change can never reach disk with a later write. A
-removal is reported as done only once it is on disk; when no commit succeeds
-the old record may remain, so disconnection fails and keeps the saved switch,
-and Platforms keeps offering Disconnect for that sign-in until a retry, or any
-later successful commit, confirms the removal. An account that left memory
-during disconnection is treated the same way: its switch is cleared only once
-removal of that sign-in is confirmed. When a failed write, such as a
-replacement sign-in, drops an earlier account that was never revoked, Ogh keeps
-that account's tokens in memory and Platforms offers Disconnect for it, which
-revokes them before finishing the removal. Each sign-in whose removal is not
-finished and whose tokens nobody revoked yet keeps them in its own pending
-record, apart from the account and from other pending records, and Platforms
-shows "Removal not finished" for its provider, also beside a stored account of
-that provider; Disconnect then first revokes and removes that earlier
-sign-in, leaving the stored account, its destination and its switch alone.
-A failed write is undone record by record, so it never removes a pending record
-it did not introduce.
-When storage drops an account, its destination is removed once configuration
-unlocks, keeping its saved switch. Sign-in
-completion (token exchange result, YouTube channel lookup, Twitch approval
-wait) and disconnection run in the view model, so they finish and report their
-result when the activity is recreated meanwhile. A sign-in attempt starts
-when Connect is pressed, and only the latest attempt of a provider completes: a
-later Connect or a disconnect supersedes an earlier pending attempt, whatever
-order their authorizations return in, which then neither saves its account nor
-revokes it after a failed lookup. A Connect pressed while an earlier sign-in is
-being written supersedes it too: a new sign-in is first written as a pending
-record, which is never loaded as an account, and becomes the account only in
-one commit made after its attempt is checked again. A Connect pressed before
-that commit begins supersedes it, and its pending record is removed; one
-pressed while that commit runs is ordered after it, so the earlier sign-in is
-accepted and the newer attempt replaces it when it completes. A pending record
-left by process death, a failed removal or a failed acceptance is a pending
-removal: never usable, with Disconnect offered for it, in the same process and
-after restart. A new sign-in never overwrites another sign-in's pending record.
-A Twitch device code is
-opened and shown only while its Connect is the current attempt. A pending YouTube attempt is kept across
-activity recreation and adopted after process death unless a newer one began. A YouTube sign-in is
-stored only after its channel lookup succeeds, so a failed lookup leaves any
-earlier account untouched. Go Live uses only the sign-in each enabled provider
-destination showed when preparation began, and checks again when capture is
-handed the endpoints that those sign-ins produced; a sign-in that replaced
-one, or a refresh superseded by one, fails the whole preparation, manual
-destinations included, and asks to Go Live again. A token refresh is saved only while the sign-in that
-requested it is still stored, and disconnection removes an account only while
-its sign-in is still stored. A saved switch records the
-sign-in it was set for and applies only to that sign-in, so a new sign-in
-starts on and never inherits an earlier account's choice, while a stored
-account keeps its own choice until it is disconnected. A switch change applies
-to the account stored at that moment. A connection completed during a session
-appears once the session ends if its sign-in is still the stored account; a
-later sign-in of the same provider replaces it. Ogh stores the YouTube and
-Twitch choices independently and restores them after app restart; activity
-recreation keeps the list already restored, including a session's list. If those preferences
-cannot be read, provider destinations stay off. Failed switch writes leave the
-switch unchanged and display an error until a switch is saved, which also
-clears a preference read error. Nothing changes the saved choice during
-revocation. Revocation holds up Go Live only while that provider's destination
-is enabled. If a new sign-in replaces the account during revocation, the new
-account keeps its credentials and destination. If Go Live starts during
-revocation, the disconnect still removes the account and its switch when it
-finishes, but the session keeps its destination list; the row is removed once
-the session ends. Successful disconnection removes the account and
-destination before clearing the switch. Google's `invalid_token` answer counts
-as revoked. When Twitch rejects the access token, Ogh renews it with the
-refresh token and revokes the new one; Twitch refresh tokens are single-use,
-so the renewed tokens are kept for that sign-in before the new access token is
-revoked: held in memory first, then written to the account while its sign-in
-is stored, or to a pending record of their own when a new sign-in replaced it
-meanwhile. A retry after a failed revocation uses them, and first writes them
-again when that failed, so a later restart keeps them too; only process death
-before any of those writes succeeds loses them. The new access token is never
-revoked with tokens nobody keeps. When Twitch rejects the refresh
-token too, the account counts as revoked. If cleanup fails, Ogh warns the user and retries on startup for
-confirmed disconnected accounts; a choice saved for a replaced sign-in is also
-removed on startup.
+Connecting creates exactly one provider-managed destination.
+
+**Stored state.** Everything Ogh stores for a provider is one encrypted value,
+`provider_state_<PROVIDER>`, written whole in one commit: the account's sign-in
+ID, the stored sign-ins, and the destination switch with the sign-in it was set
+for. Each sign-in has its own random ID, kept when channel details are filled in
+or tokens are refreshed, and a status: `ACTIVE` (the account; at most one) or
+`PENDING_REMOVAL` (not usable; its tokens were never revoked, or it was revoked
+and only its record is left). A value is used only once it is on disk. Values
+that earlier versions stored in separate fields are converted into this state on
+startup and removed with the provider's next commit. An account an earlier
+version stored beside an existing state, such as after running an older build in
+between, is taken as a new sign-in, so a switch saved for another sign-in never
+applies to it.
+
+**Transitions.** Every change is one transition of the provider's state, owned
+by `TokenManager`: under one lock it applies a pure `reduce(state, event)`,
+writes the result in one commit and publishes it once it is on disk. Network
+work (token exchange, channel lookup, revocation) never runs under the lock, and
+each operation touches only the sign-in it captured when it started:
+
+- A sign-in attempt starts when Connect is pressed; only the latest attempt of a
+  provider completes. Its attempt is checked under the lock right before the one
+  commit that stores it, so a Connect or Disconnect pressed before that check
+  supersedes it, and one pressed while the commit runs is ordered after it. A
+  YouTube sign-in is stored only after its channel lookup succeeds; a Twitch
+  device code is opened only while its Connect is the current attempt. A pending
+  YouTube attempt is kept across activity recreation and adopted after process
+  death unless a newer one began.
+- A new sign-in becomes the account and starts on; the earlier account's switch
+  no longer applies. An earlier account of another channel becomes a pending
+  removal holding its tokens, shown as "Removal not finished". One of the same
+  channel is handed over and removed without revocation, since both belong to
+  one grant and revoking the earlier one could end it for the new one.
+- Disconnect chooses what to remove when it is pressed, from what is stored then:
+  the oldest pending removal while there is one, which leaves the account, its
+  destination and its switch alone and does not hold up Go Live, otherwise the
+  account. It revokes that sign-in's tokens, then removes it, and with it its
+  switch, in one commit. Removing an earlier sign-in never removes the account:
+  should that sign-in be the account, nothing is removed and Go Live is held for
+  its provider until the attempt ends. Revocation of the account holds up Go Live
+  only while its destination is enabled. If a new sign-in replaces the account
+  during revocation, the new account keeps its credentials, destination and
+  switch, and only the revoked sign-in is removed. If Go Live starts during
+  revocation, the session keeps its destination list and the row goes once the
+  session ends.
+- A token refresh is saved only while its sign-in is the account. A switch is
+  saved only for the account's sign-in and applies only to it. Google's
+  `invalid_token` answer counts as revoked. When Twitch rejects an access token,
+  Ogh records in the sign-in's state that it is about to exchange the refresh
+  token, exchanges it, stores the renewed tokens, and only then revokes the new
+  access token. When Twitch rejects the refresh token too, the sign-in counts as
+  revoked, unless an earlier exchange's renewed tokens were never stored: then
+  the revocation cannot be confirmed, Ogh asks the user once to remove Ogh under
+  Connections in Twitch's settings, and the next Disconnect finishes.
+- Go Live uses only the sign-in each enabled provider destination showed when
+  preparation began, and checks again when capture is handed the endpoints those
+  sign-ins produced; a sign-in that replaced one fails the whole preparation and
+  asks to Go Live again. A connection completed during a session appears once the
+  session ends if its sign-in is still the account. Sign-in completion and
+  disconnection run in the view model, so they finish and report their result
+  when the activity is recreated meanwhile. Ogh restores the YouTube and Twitch
+  switches after app restart; activity recreation keeps the list already
+  restored, including a session's list. If the switches cannot be read, provider
+  destinations stay off; a failed switch write leaves the switch unchanged and
+  shows an error until a switch is saved.
+
+**Failure policy.** An uncertain sign-in is never the account: it is a pending
+removal, retryable, in the same process and after restart.
+
+| Transition | Write fails | Write throws | Process dies before the write | Process dies after the write | Cancelled |
+|---|---|---|---|---|---|
+| Store a new sign-in | Previous state written back (in memory too); earlier account kept; "Secure account storage is unavailable" | Nothing changed | Restart has the previous state; the new tokens were never stored | Restart has the new account | Not stored, nothing reported |
+| Refresh tokens | Previous state kept | Nothing changed | Previous tokens | Refreshed tokens | Previous tokens |
+| Set a switch | Switch unchanged, error shown | Same | Previous switch | New switch | Previous switch |
+| Record a Twitch exchange | Exchange not started; Disconnect fails, retryable | Same | Nothing exchanged | Mark kept until renewed tokens are stored | Nothing exchanged |
+| Store renewed Twitch tokens | Not revoked; Disconnect fails; the mark stays, so the next attempt fails closed once | Same | Accepted limit: the renewed tokens are lost (Twitch expires them); the mark makes the next attempt fail closed once | Retry revokes the renewed tokens | Same as process death |
+| Remove after revocation | Sign-in, destination and switch kept; Disconnect fails, retryable | Same | Previous state; the retry revokes again | Removed | Not removed; retryable |
+| Write back after a failed write fails | Value in memory is the previous one, so the stored state stays the previous one | The state safe either way is published (no account unless both agree, every sign-in of either kept as a pending removal, the switch off) and written with the next commit | Disk has the previous state | — | — |
+
+A stored state that cannot be read is kept as it is: its provider shows
+"Removal not finished", nothing writes it, and Disconnect reads it again; once it
+can be read, everything in it is back. When storage drops an account, its
+destination is removed once configuration unlocks. Cancellation of a Connect,
+a Disconnect or a Go Live preparation reports nothing, returns the screen to idle,
+stops anything it started, and is rethrown.
 
 Provider destinations store no ingest key. Their `DestinationType` is
 `YOUTUBE_OAUTH` or `TWITCH_OAUTH`, and their endpoint is resolved in memory for
@@ -510,8 +515,8 @@ the service finishes the transition.
 
 The shared destination repository is an in-memory state owner observed by
 Compose. MainActivity synchronizes its manual subset to Android encrypted
-storage. It restores destinations from connected accounts and the separate
-non-secret switch settings in Preferences DataStore before showing Preview.
+storage. It restores destinations from connected accounts and their switches,
+stored with each provider's account state, before showing Preview.
 
 ### 6.3 ScreenCaptureService
 
@@ -664,7 +669,7 @@ and test boundary, not a separately shipped desktop application.
 |---|---|---|
 | Non-secret settings | Preferences DataStore key `settings_json_v1`, JSON schema 1 | private app storage, durable |
 | Manual destinations and keys | `SecureDestinationStorage`, JSON array | AES-256-GCM with Android Keystore |
-| OAuth tokens/account IDs | `TokenManager` + encrypted provider fields | AES-256-GCM with Android Keystore |
+| OAuth tokens, account IDs and provider switches | `TokenManager`, one `ProviderState` value per provider | AES-256-GCM with Android Keystore |
 | Custom pause image | external document provider | retained read URI only |
 | Provider ingest credentials | preparation/session memory | never persisted |
 | MediaProjection result | active process/session memory | never persisted |

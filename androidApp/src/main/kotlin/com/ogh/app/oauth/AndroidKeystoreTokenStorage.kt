@@ -71,6 +71,8 @@ internal class AndroidKeystoreTokenStorage(context: Context) : TokenStorage {
         return cipher.doFinal(encrypted).toString(Charsets.UTF_8)
     }
 
+    override fun names(): Set<String> = preferences.all.keys.toSet()
+
     fun remove(vararg names: String) {
         preferences.edit {
             names.forEach(::remove)

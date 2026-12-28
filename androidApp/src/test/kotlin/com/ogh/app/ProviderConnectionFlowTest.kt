@@ -9,6 +9,7 @@ import com.ogh.app.oauth.TokenManager
 import com.ogh.app.oauth.TwitchAuthException
 import com.ogh.app.oauth.TwitchDeviceAuthClient
 import com.ogh.app.oauth.TwitchDeviceAuthorization
+import com.ogh.app.oauth.TwitchRevocationUnconfirmedException
 import com.ogh.app.viewmodel.StreamViewModel
 import com.ogh.shared.domain.Destination
 import com.ogh.shared.domain.DestinationType
@@ -124,28 +125,30 @@ class ProviderConnectionFlowTest {
     }
 
     /**
-     * Maintainer question (PR comment 8147550140): a Connect pressed while the previous sign-in is
-     * being written supersedes it. The write is put back to the earlier account, nothing is
-     * published or reported for it, and the newer attempt completes normally.
+     * A Connect pressed while an earlier sign-in is being saved supersedes it up to the final
+     * attempt check, made under the store's lock right before the one commit that saves it; one
+     * pressed while that commit runs is ordered after it, and its sign-in replaces it when it
+     * completes.
      */
     @Test
-    fun connectPressedDuringSave_supersedesTheSignInBeingSaved() = flowTest {
+    fun connectPressedDuringSave_supersedesItUntilTheFinalCheck() = flowTest {
         for (provider in StreamingProvider.entries) {
             for (withEarlier in listOf(true, false)) {
                 val app = App()
                 val earlier = if (withEarlier) app.signIn(provider).also { app.toggle(provider) } else null
                 val reported = app.messages.size
                 var newerAttempt: String? = null
-                app.disk.beforeCommit = {
-                    app.disk.beforeCommit = null
+                val signIn = account(provider)
+                app.vm.completeProviderSignIn(provider, app.vm.beginProviderSignIn(provider), { signIn }) { account, isCurrent ->
+                    // Pressed after the view model's check, before the store's final one.
                     newerAttempt = app.vm.beginProviderSignIn(provider)
+                    app.tokens.saveNewSignIn(account, isCurrent)
                 }
-                app.connect(provider) { account(provider) }
                 advanceUntilIdle()
 
                 val newerId = assertNotNull(newerAttempt)
                 assertEquals(earlier, app.tokens.getAccount(provider))
-                assertNull(app.tokens.pendingRemoval(provider))
+                assertTrue(app.tokens.pendingRemovalsOf(provider).isEmpty())
                 assertEquals(earlier, app.restarted().tokens.getAccount(provider))
                 if (earlier == null) assertNull(app.row(provider)) else assertFalse(app.row(provider)!!.enabled)
                 assertEquals(reported, app.messages.size)
@@ -157,6 +160,22 @@ class ProviderConnectionFlowTest {
                 assertTrue(app.row(provider)!!.enabled)
                 assertEquals("Connected to ${provider.displayName}", app.messages.last())
                 assertEquals(newer, app.restarted().tokens.getAccount(provider))
+
+                // Pressed while the commit runs: the sign-in is saved, and the newer one replaces it.
+                var duringCommit: String? = null
+                app.disk.beforeCommit = {
+                    app.disk.beforeCommit = null
+                    duringCommit = app.vm.beginProviderSignIn(provider)
+                }
+                val saved = account(provider)
+                app.connect(provider) { saved }
+                advanceUntilIdle()
+                assertEquals(saved, app.tokens.getAccount(provider))
+                val latest = account(provider)
+                app.vm.completeProviderSignIn(provider, assertNotNull(duringCommit), { latest }, app.tokens::saveNewSignIn)
+                advanceUntilIdle()
+                assertEquals(latest, app.tokens.getAccount(provider))
+                assertEquals(latest, app.restarted().tokens.getAccount(provider))
             }
         }
     }
@@ -286,27 +305,26 @@ class ProviderConnectionFlowTest {
     }
 
     /**
-     * Review thread 5072507416: when removal, rollback and cleanup commits all fail, the sign-in
-     * stays a pending removal that is not usable, keeps its switch and can be disconnected again
-     * in the same process once storage recovers.
+     * Review thread 5072507416: when a removal cannot be committed, the stored state stays as it
+     * was, in this process and after a restart: the account, its destination and its switch stay,
+     * and Disconnect can be retried once storage recovers.
      */
     @Test
-    fun uncommittedRemoval_staysRetryableAndFinishesWithoutRestart() = flowTest {
+    fun uncommittedRemoval_keepsTheAccountAndIsRetried() = flowTest {
         for (provider in StreamingProvider.entries) {
             val app = App()
             val stored = app.signIn(provider)
             app.toggle(provider)
 
-            app.disk.commitsToFail = 3
+            // The removal and the write that restores the state in memory both fail.
+            app.disk.commitsToFail = 2
             app.disconnect(provider)
             advanceUntilIdle()
 
             assertEquals("Could not remove the ${provider.displayName} account. Try again.", app.messages.last())
-            assertNull(app.tokens.getAccount(provider))
-            assertEquals(PendingRemoval(stored.signInId, null), app.tokens.pendingRemoval(provider))
-            assertNull(app.row(provider))
+            assertEquals(stored, app.tokens.getAccount(provider))
+            assertFalse(app.row(provider)!!.enabled)
             assertEquals(ProviderChoice(stored.signInId, false), app.settings.saved[provider])
-            // A restart now finds the record that never left disk, with its own switch.
             val beforeRecovery = app.restarted()
             assertEquals(stored, beforeRecovery.tokens.getAccount(provider))
             assertFalse(beforeRecovery.row(provider)!!.enabled)
@@ -314,10 +332,9 @@ class ProviderConnectionFlowTest {
             app.disconnect(provider)
             advanceUntilIdle()
 
-            // Its access was revoked by the first attempt; the retry only finishes the removal.
-            assertEquals(listOf(stored), app.revoked)
+            assertEquals(listOf(stored, stored), app.revoked)
             assertEquals("Disconnected from ${provider.displayName}", app.messages.last())
-            assertNull(app.tokens.pendingRemoval(provider))
+            assertNull(app.tokens.getAccount(provider))
             assertNull(app.settings.saved[provider])
             val restarted = app.restarted()
             assertNull(restarted.tokens.getAccount(provider))
@@ -326,13 +343,13 @@ class ProviderConnectionFlowTest {
     }
 
     /**
-     * Known gap (a226ed8): a replacement whose save and recovery fail drops the earlier account
-     * without revoking it. Disconnecting the pending removal revokes those tokens.
+     * Known gap (a226ed8): a replacement whose save fails, also when writing the previous state
+     * back fails, leaves the earlier account, its destination and its switch as they were.
      */
     @Test
-    fun failedReplacementSave_earlierSignInIsRevokedWhenDisconnected() = flowTest {
+    fun failedReplacementSave_keepsTheEarlierAccount() = flowTest {
         for (provider in StreamingProvider.entries) {
-            for (failedCommits in listOf(2, 3)) {
+            for (failedCommits in listOf(1, 2)) {
                 val app = App()
                 val earlier = app.signIn(provider)
                 app.toggle(provider)
@@ -341,19 +358,13 @@ class ProviderConnectionFlowTest {
                 app.signIn(provider, expectStored = false)
 
                 assertEquals("Secure account storage is unavailable", app.messages.last())
-                assertNull(app.tokens.getAccount(provider))
-                assertEquals(PendingRemoval(earlier.signInId, earlier), app.tokens.pendingRemoval(provider))
-                assertNull(app.row(provider))
+                assertEquals(earlier, app.tokens.getAccount(provider))
+                assertTrue(app.tokens.pendingRemovalsOf(provider).isEmpty())
+                assertFalse(app.row(provider)!!.enabled)
                 assertEquals(ProviderChoice(earlier.signInId, false), app.settings.saved[provider])
-
-                app.disconnect(provider)
-                advanceUntilIdle()
-
-                assertEquals(listOf(earlier), app.revoked)
-                assertEquals("Disconnected from ${provider.displayName}", app.messages.last())
-                assertNull(app.tokens.pendingRemoval(provider))
-                assertNull(app.settings.saved[provider])
-                assertNull(app.restarted().tokens.getAccount(provider))
+                val restarted = app.restarted()
+                assertEquals(earlier, restarted.tokens.getAccount(provider))
+                assertFalse(restarted.row(provider)!!.enabled)
             }
         }
     }
@@ -387,22 +398,20 @@ class ProviderConnectionFlowTest {
     }
 
     /**
-     * A switch that could not be cleared, or switches that could not be read, never carry into a
-     * new connection.
+     * A switch goes with its sign-in, and switches that could not be read never carry into a new
+     * connection.
      */
     @Test
     fun staleOrUnreadableSwitches_doNotCarryIntoANewConnection() = flowTest {
         for (provider in StreamingProvider.entries) {
             val app = App()
-            val old = app.signIn(provider)
+            app.signIn(provider)
             app.toggle(provider)
-            app.settings.failWrites = true
             app.disconnect(provider)
             advanceUntilIdle()
             assertNull(app.tokens.getAccount(provider))
-            assertEquals(ProviderChoice(old.signInId, false), app.settings.saved[provider])
+            assertNull(app.settings.saved[provider])
 
-            app.settings.failWrites = false
             app.signIn(provider)
             assertTrue(app.row(provider)!!.enabled)
             val restarted = app.restarted()
@@ -419,8 +428,8 @@ class ProviderConnectionFlowTest {
     }
 
     /**
-     * A successful switch save clears its own save error, but not a newer unrelated message, and
-     * Activity recreation during a session keeps the session's list despite a read error.
+     * A successful switch save clears its own save error, and Activity recreation during a session
+     * keeps the session's list despite a read error.
      */
     @Test
     fun saveErrorsAndRecreation_keepTheRightState() = flowTest {
@@ -434,17 +443,6 @@ class ProviderConnectionFlowTest {
         app.toggle(StreamingProvider.YOUTUBE)
         assertEquals("Ready to stream", app.vm.statusMessage.value)
 
-        app.settings.failWrites = true
-        app.toggle(StreamingProvider.YOUTUBE)
-        app.settings.failClears = true
-        app.settings.failWrites = false
-        app.disconnect(StreamingProvider.TWITCH)
-        advanceUntilIdle()
-        val newer = "Disconnected from Twitch but could not clear its switch. Will retry on startup."
-        assertEquals(newer, app.vm.statusMessage.value)
-        app.toggle(StreamingProvider.YOUTUBE)
-        assertTrue(app.row(StreamingProvider.YOUTUBE)!!.enabled)
-        assertEquals(newer, app.vm.statusMessage.value)
 
         assertTrue(app.vm.beginPreparing())
         app.vm.onConnectionSuccess()
@@ -457,76 +455,165 @@ class ProviderConnectionFlowTest {
     }
 
     /**
-     * Review thread 5073734128: a sign-in superseded during its save never becomes the account
-     * after a restart, whether the process dies between its write and its cleanup, before an
-     * unsuperseded sign-in is accepted, or the cleanup fails or throws. Its pending record comes
-     * back as a pending removal: never usable, never shown as a destination, and revocable.
+     * Review thread 5073734128: a new sign-in is stored in one commit or not at all. A process
+     * that dies before that commit restarts with the earlier account, its switch and nothing
+     * pending; one that dies after it restarts with the new account, and the earlier account of
+     * another channel as a pending removal that Disconnect revokes first, leaving the account.
      */
     @Test
-    fun interruptedSave_neverComesBackAsTheAccountAfterRestart() = flowTest {
+    fun interruptedSave_restartsWithOneWholeState() = flowTest {
         for (provider in StreamingProvider.entries) {
-            for (mode in listOf("crash", "crash before acceptance", "failed cleanup", "thrown cleanup")) {
+            for (crashAfter in listOf(false, true)) {
                 val app = App()
                 val earlier = app.signIn(provider)
                 app.toggle(provider)
-                val reported = app.messages.size
-                var commits = 0
-                // What reached disk when the process died, read by a new process afterwards.
-                var crashed: Pair<FakeTokenStorage, FlowSettings>? = null
+                var crashed: FakeTokenStorage? = null
                 app.disk.beforeCommit = {
-                    commits += 1
-                    when (commits) {
-                        // The pending write: a Connect pressed now supersedes the sign-in.
-                        1 -> {
-                            if (mode != "crash before acceptance") app.vm.beginProviderSignIn(provider)
-                            if (mode == "thrown cleanup") app.disk.failEncryption = true
-                        }
-                        // The cleanup, or the acceptance of a sign-in that was not superseded.
-                        2 -> {
-                            if (mode.startsWith("crash")) crashed = app.disk.restarted() to app.settings.copy()
-                            if (mode == "failed cleanup") app.disk.commitsToFail = 1
-                        }
-                    }
+                    app.disk.beforeCommit = null
+                    if (!crashAfter) crashed = app.disk.restarted()
                 }
                 val signIn = account(provider)
                 app.connect(provider) { signIn }
                 advanceUntilIdle()
-                app.disk.beforeCommit = null
-                app.disk.failEncryption = false
 
-                if (mode == "crash before acceptance") {
-                    assertEquals(signIn, app.tokens.getAccount(provider))
-                } else {
-                    assertEquals(earlier, app.tokens.getAccount(provider))
-                    assertEquals(reported, app.messages.size)
+                val restarted = App(crashed ?: app.disk.restarted())
+                if (!crashAfter) {
+                    assertEquals(earlier, restarted.tokens.getAccount(provider))
+                    assertFalse(restarted.row(provider)!!.enabled)
+                    assertTrue(restarted.tokens.pendingRemovalsOf(provider).isEmpty())
+                    continue
                 }
-                val restarted = crashed?.let { (disk, settings) -> App(disk, settings) } ?: app.restarted()
-                assertEquals(earlier, restarted.tokens.getAccount(provider), mode)
-                assertFalse(restarted.row(provider)!!.enabled, mode)
-                assertEquals(PendingRemoval(signIn.signInId, signIn), restarted.tokens.pendingRemoval(provider), mode)
-                // Platforms shows "Removal not finished" beside the stored account.
-                assertTrue(provider in restarted.tokens.pendingRemovals.value, mode)
+                assertEquals(signIn, restarted.tokens.getAccount(provider))
+                assertTrue(restarted.row(provider)!!.enabled)
+                assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), restarted.tokens.pendingRemovalsOf(provider))
 
-                // Disconnect first finishes the unfinished sign-in and leaves the account alone,
-                // then removes the account, revoking each.
                 restarted.disconnect(provider)
                 advanceUntilIdle()
-                assertEquals(listOf(signIn), restarted.revoked, mode)
-                assertEquals("Finished removing an earlier ${provider.displayName} sign-in", restarted.messages.last(), mode)
-                assertEquals(earlier, restarted.tokens.getAccount(provider), mode)
-                assertNotNull(restarted.row(provider), mode)
-                assertNull(restarted.tokens.pendingRemoval(provider), mode)
-                assertEquals(ProviderChoice(earlier.signInId, false), restarted.settings.saved[provider], mode)
+                assertEquals(listOf(earlier), restarted.revoked)
+                assertEquals("Finished removing an earlier ${provider.displayName} sign-in", restarted.messages.last())
+                assertEquals(signIn, restarted.tokens.getAccount(provider))
+                assertTrue(restarted.row(provider)!!.enabled)
                 restarted.disconnect(provider)
                 advanceUntilIdle()
-                assertEquals(listOf(signIn, earlier), restarted.revoked, mode)
+                assertEquals(listOf(earlier, signIn), restarted.revoked)
                 assertNull(restarted.tokens.getAccount(provider))
-                assertNull(restarted.row(provider))
-                assertNull(restarted.tokens.pendingRemoval(provider))
                 val clean = restarted.restarted()
                 assertNull(clean.tokens.getAccount(provider))
-                assertNull(clean.tokens.pendingRemoval(provider))
+                assertTrue(clean.tokens.pendingRemovalsOf(provider).isEmpty())
             }
+        }
+    }
+
+    /**
+     * Review architecture finding (b762838, major) and thread 5078426419: a Disconnect pressed
+     * while a new sign-in is being saved chooses what to remove when it is pressed, from what is
+     * stored then, which never includes the sign-in being saved. It never revokes or removes that
+     * sign-in, which stays the account with its destination, also after a restart.
+     */
+    @Test
+    fun disconnectDuringAnInFlightSave_neverRemovesTheSignInBeingSaved() = flowTest {
+        for (provider in StreamingProvider.entries) {
+            for (earlierKind in listOf("none", "another channel", "same channel")) {
+                val app = App()
+                val earlier = if (earlierKind == "none") null else app.signIn(provider).also { app.toggle(provider) }
+                val signIn = account(provider).let { if (earlierKind == "same channel") it.copy(channelId = earlier!!.channelId) else it }
+                var pressed = false
+                var disconnect: Job? = null
+                app.disk.beforeCommit = {
+                    app.disk.beforeCommit = null
+                    pressed = true
+                    disconnect = app.disconnect(provider)
+                }
+                app.connect(provider) { signIn }
+                advanceUntilIdle()
+
+                assertTrue(pressed, earlierKind)
+                assertEquals(signIn, app.tokens.getAccount(provider), earlierKind)
+                assertTrue(app.row(provider)!!.enabled, earlierKind)
+                assertFalse(signIn in app.revoked, earlierKind)
+                assertTrue(app.tokens.pendingRemovalsOf(provider).isEmpty(), earlierKind)
+                when (earlierKind) {
+                    "none" -> assertNull(disconnect)
+                    else -> {
+                        // The earlier account, handed over or left pending, is what it revoked.
+                        assertEquals(if (earlierKind == "same channel") emptyList() else listOf(earlier!!), app.revoked)
+                        assertTrue(
+                            "${provider.displayName} was connected again during disconnection. The new connection was kept." in app.messages,
+                            earlierKind,
+                        )
+                    }
+                }
+                val restarted = app.restarted()
+                assertEquals(signIn, restarted.tokens.getAccount(provider), earlierKind)
+                assertTrue(restarted.row(provider)!!.enabled, earlierKind)
+                assertTrue(restarted.tokens.pendingRemovalsOf(provider).isEmpty(), earlierKind)
+            }
+        }
+    }
+
+    /**
+     * Review thread 5078426419: while an earlier sign-in's removal runs, Go Live is held for its
+     * provider only when the sign-in being removed is the account, and the removal then never
+     * removes it; while it is not the account, Go Live is not held.
+     */
+    @Test
+    fun earlierRemoval_holdsGoLiveOnlyWhileTheSignInItRemovesIsTheAccount() = flowTest {
+        val provider = StreamingProvider.YOUTUBE
+        val app = App()
+        val account = app.signIn(provider)
+        var stored: String? = account.signInId
+        app.vm.attachAccounts { if (it == provider) stored else null }
+        val revocation = CompletableDeferred<Boolean>()
+        var forgot = false
+        assertNotNull(app.vm.finishPendingRemoval(provider, "earlier", revoke = { revocation.await() }, forget = { forgot = true; true }))
+        advanceUntilIdle()
+
+        assertNull(app.vm.validateForStreaming())
+        stored = "earlier"
+        assertEquals("Wait for YouTube to finish disconnecting.", app.vm.validateForStreaming())
+        revocation.complete(true)
+        advanceUntilIdle()
+
+        assertFalse(forgot)
+        assertEquals("Could not remove the earlier YouTube sign-in. Try again.", app.messages.last())
+        assertNull(app.vm.validateForStreaming())
+    }
+
+    /**
+     * Review thread 5078426454: a provider whose stored state cannot be read shows an unfinished
+     * removal and is never written; Disconnect reads it again, and once it can be read everything
+     * in it is back and can be removed.
+     */
+    @Test
+    fun unreadableState_staysAnUnfinishedRemovalUntilItCanBeRead() = flowTest {
+        for (provider in StreamingProvider.entries) {
+            val app = App()
+            val earlier = app.signIn(provider)
+            val account = app.signIn(provider)
+            val disk = app.disk.restarted().also { it.unreadable += "provider_state_${provider.name}" }
+            val restarted = App(disk)
+            assertNull(restarted.tokens.getAccount(provider))
+            assertNull(restarted.row(provider))
+            assertTrue(provider in restarted.tokens.pendingRemovals.value)
+
+            restarted.disconnect(provider)
+            advanceUntilIdle()
+            assertEquals("Could not read the stored ${provider.displayName} sign-ins. Try again.", restarted.messages.last())
+            assertTrue(restarted.revoked.isEmpty())
+            assertEquals(account, App(disk.restarted()).tokens.getAccount(provider))
+
+            disk.unreadable.clear()
+            restarted.disconnect(provider)
+            advanceUntilIdle()
+            assertEquals("Read the stored ${provider.displayName} sign-ins again. Disconnect what is left.", restarted.messages.last())
+            assertEquals(account, restarted.tokens.getAccount(provider))
+            assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), restarted.tokens.pendingRemovalsOf(provider))
+
+            restarted.disconnect(provider)
+            advanceUntilIdle()
+            assertEquals(listOf(earlier), restarted.revoked)
+            assertEquals("Finished removing an earlier ${provider.displayName} sign-in", restarted.messages.last())
+            assertEquals(account, restarted.tokens.getAccount(provider))
         }
     }
 
@@ -729,14 +816,15 @@ class ProviderConnectionFlowTest {
     }
 
     /**
-     * Review thread 5074887500 (and 5073734133): Disconnect renews a rejected Twitch access token,
-     * the save of the renewed tokens fails, and revoking them fails too. The renewed tokens are
-     * kept in memory as the ones to revoke, Platforms shows "Removal not finished", and the retry
-     * revokes them, not the consumed ones: in the same process while storage still fails, and
-     * after a restart once the retry wrote them.
+     * Review threads 5074887500 and 5073734133: Disconnect renews a rejected Twitch access token
+     * and the save of the renewed tokens fails, so they are never revoked: nobody could retry with
+     * them. The exchange was recorded first, so the next attempt, in the same process or right
+     * after a restart, does not count Twitch rejecting the consumed refresh token as revoked: it
+     * fails closed and tells the user to remove Ogh in Twitch's settings, once, and the Disconnect
+     * after that finishes.
      */
     @Test
-    fun failedSaveOfRenewedTwitchTokens_thenFailedRevocation_isRetriedWithThem() = flowTest {
+    fun failedSaveOfRenewedTwitchTokens_isNotRevokedAndFailsClosed() = flowTest {
         val provider = StreamingProvider.TWITCH
         for (restart in listOf(false, true)) {
             val server = MockWebServer().apply { start() }
@@ -746,45 +834,41 @@ class ProviderConnectionFlowTest {
                 app.toggle(provider)
                 server.enqueue(twitchJson(INVALID_TOKEN, 400))
                 server.enqueue(twitchJson(REFRESHED_TOKEN, 200))
-                server.enqueue(MockResponse().setResponseCode(503))
-                app.disk.commitsToFail = 1
+                // The save of the renewed tokens fails, and so does writing the state back.
+                app.onKeep = { app.disk.commitsToFail = 2 }
 
                 app.disconnect(provider)
                 advanceUntilIdle()
+                app.onKeep = null
 
-                val renewed = stored.copy(
-                    accessToken = "new-access-token",
-                    refreshToken = "new-refresh-token",
-                    expiresAtMs = 1_000L + 3_600_000L,
-                )
                 assertEquals("Could not revoke Twitch access. Check your connection and try again.", app.messages.last())
-                assertEquals(stored, app.tokens.getAccount(provider))
-                assertEquals(renewed, app.tokens.tokensToRevoke(provider, stored.signInId))
-                assertTrue(provider in app.tokens.pendingRemovals.value)
-                assertNotNull(app.row(provider))
                 assertEquals(
-                    listOf(revokeBody(stored.accessToken), refreshBody(stored.refreshToken!!), revokeBody("new-access-token")),
-                    List(3) { server.takeRequest().body.readUtf8() },
+                    listOf(revokeBody(stored.accessToken), refreshBody(stored.refreshToken!!)),
+                    List(2) { server.takeRequest().body.readUtf8() },
                 )
+                assertEquals(2, server.requestCount)
+                assertEquals(stored, app.tokens.getAccount(provider))
+                assertNotNull(app.row(provider))
+                assertTrue(app.tokens.renewalUnconfirmed(provider, stored.signInId))
 
-                val retrying = if (restart) {
-                    // The retry writes the renewed tokens first; its revocation fails again.
-                    server.enqueue(MockResponse().setResponseCode(503))
-                    app.disconnect(provider)
-                    advanceUntilIdle()
-                    assertEquals(revokeBody("new-access-token"), server.takeRequest().body.readUtf8())
-                    assertEquals(renewed, app.tokens.getAccount(provider))
-                    app.restarted().also { assertEquals(renewed, it.tokens.tokensToRevoke(provider, stored.signInId)) }
-                } else {
-                    // Storage still fails when the retry writes them, so they are revoked from memory.
-                    app.disk.commitsToFail = 1
-                    app
-                }
-                server.enqueue(MockResponse().setResponseCode(200))
+                val retrying = if (restart) app.restarted() else app
+                assertEquals(stored, retrying.tokens.getAccount(provider))
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
                 retrying.disconnect(provider)
                 advanceUntilIdle()
 
-                assertEquals(revokeBody("new-access-token"), server.takeRequest().body.readUtf8())
+                assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, retrying.messages.last())
+                assertEquals(stored, retrying.tokens.getAccount(provider))
+                assertFalse(retrying.row(provider)!!.enabled)
+                assertEquals(ProviderChoice(stored.signInId, false), retrying.settings.saved[provider])
+                repeat(2) { server.takeRequest() }
+
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
+                retrying.disconnect(provider)
+                advanceUntilIdle()
+
                 assertEquals("Disconnected from Twitch", retrying.messages.last())
                 assertNull(retrying.tokens.getAccount(provider))
                 assertTrue(retrying.tokens.pendingRemovals.value.isEmpty())
@@ -868,6 +952,124 @@ class ProviderConnectionFlowTest {
         }
     }
 
+    /**
+     * Model-based test of the whole flow as MainActivity wires it, for both providers: each seed
+     * runs a random sequence of Connects whose sign-in completes at once, late or with an error,
+     * Disconnects whose revocation finishes later or fails, switch changes, Go Live and stop,
+     * restarts, and failed storage commits. After every step it checks that the session's
+     * destination list never changes while a session runs (invariant 4), that a destination is
+     * shown, and used by Go Live, only for a provider whose sign-in is the account (2), that a
+     * restored destination follows only its own sign-in's switch (5), and that a restart shows the
+     * same accounts (6). [TokenStoreModelTest] checks the stored state itself.
+     */
+    @Test
+    fun randomInterleavings_keepTheFlowInvariants() = flowTest {
+        for (seed in 0 until FLOW_SEEDS) {
+            val random = kotlin.random.Random(seed)
+            var app = App(manual = listOf(manualDestination()))
+            val lateSignIns = mutableListOf<Pair<StreamingProvider, CompletableDeferred<ProviderAccount>>>()
+            val revocations = mutableListOf<Pair<StreamingProvider, CompletableDeferred<Boolean>>>()
+            var sessionList: List<Destination>? = null
+            val trace = mutableListOf<String>()
+            fun fail(message: String): Nothing =
+                throw AssertionError("seed $seed: $message\n" + trace.takeLast(12).joinToString("\n"))
+
+            repeat(FLOW_STEPS) { step ->
+                val provider = StreamingProvider.entries[random.nextInt(2)]
+                val locked = app.vm.streamState.value.locksConfiguration
+                if (random.nextInt(8) == 0) app.disk.commitsToFail = 1 + random.nextInt(2)
+                when (random.nextInt(10)) {
+                    0, 1 -> {
+                        trace += "$step connect ${provider.name}"
+                        when (random.nextInt(3)) {
+                            0 -> app.signIn(provider, expectStored = false)
+                            1 -> CompletableDeferred<ProviderAccount>().also { late ->
+                                lateSignIns += provider to late
+                                app.connect(provider) { late.await() }
+                            }
+                            else -> app.connect(provider) { throw IOException("denied") }
+                        }
+                    }
+                    2 -> lateSignIns.removeFirstOrNull()?.let { (p, late) ->
+                        trace += "$step late sign-in ${p.name}"
+                        if (random.nextBoolean()) late.complete(account(p)) else late.completeExceptionally(IOException("late"))
+                    }
+                    3 -> if (revocations.none { it.first == provider }) {
+                        val revocation = CompletableDeferred<Boolean>()
+                        app.revocation = revocation
+                        if (app.disconnect(provider) != null) {
+                            revocations += provider to revocation
+                            trace += "$step disconnect ${provider.name}"
+                        }
+                        app.revocation = null
+                    }
+                    4 -> revocations.removeFirstOrNull()?.let { (p, revocation) ->
+                        trace += "$step revocation ${p.name} done"
+                        revocation.complete(random.nextInt(4) != 0)
+                    }
+                    5 -> if (!locked && app.row(provider) != null) {
+                        trace += "$step toggle ${provider.name}"
+                        app.toggle(provider)
+                    }
+                    6 -> if (!locked && app.vm.validateForStreaming() == null && app.vm.beginPreparing()) {
+                        trace += "$step go live"
+                        for (p in StreamingProvider.entries) {
+                            if (app.row(p)?.enabled == true) {
+                                // Go Live takes the credentials of the sign-in the destination showed.
+                                val account = app.tokens.getAccount(p) ?: fail("${p.name} enabled without an account")
+                                runCatching { app.vm.accountForPreparation(p, account) }
+                                    .onFailure { fail("${p.name} account is not the one its destination showed") }
+                            }
+                        }
+                        app.vm.onConnectionSuccess()
+                        sessionList = app.vm.destinationRepository.destinations.value
+                    }
+                    7 -> if (locked) {
+                        trace += "$step stop"
+                        app.vm.stopStreaming()
+                        sessionList = null
+                    }
+                    8 -> if (!locked) {
+                        trace += "$step restart"
+                        val before = StreamingProvider.entries.associateWith { app.tokens.getAccount(it) }
+                        app.disk.commitsToFail = 0
+                        app = app.restarted()
+                        lateSignIns.clear()
+                        revocations.clear()
+                        for (p in StreamingProvider.entries) {
+                            if (app.tokens.getAccount(p) != before[p]) fail("${p.name} restarted with another account")
+                            val row = app.row(p)
+                            if ((row != null) != (before[p] != null)) fail("${p.name} destination after restart")
+                            val switch = app.tokens.stateOf(p).accountSwitch
+                            if (row != null && row.enabled != (switch?.enabled ?: true)) fail("${p.name} restored switch")
+                        }
+                    }
+                    else -> trace += "$step idle"
+                }
+                advanceUntilIdle()
+                app.disk.commitsToFail = 0
+
+                val session = sessionList
+                if (app.vm.streamState.value.locksConfiguration) {
+                    if (session != null && app.vm.destinationRepository.destinations.value != session) {
+                        fail("the session's destination list changed")
+                    }
+                } else {
+                    for (p in StreamingProvider.entries) {
+                        val disconnecting = revocations.any { it.first == p }
+                        if (!disconnecting && app.row(p) != null && app.tokens.getAccount(p) == null) {
+                            fail("${p.name} destination shown without an account")
+                        }
+                    }
+                }
+            }
+            // Finish what is left, so no work outlives the seed.
+            lateSignIns.forEach { it.second.cancel() }
+            revocations.forEach { it.second.complete(false) }
+            advanceUntilIdle()
+        }
+    }
+
     private fun twitchClient(server: MockWebServer): TwitchDeviceAuthClient {
         val baseUrl = server.url("/").toString().removeSuffix("/")
         return TwitchDeviceAuthClient(nowMs = { 1_000L }, identityBaseUrl = baseUrl, helixBaseUrl = baseUrl)
@@ -913,12 +1115,13 @@ class ProviderConnectionFlowTest {
      */
     private inner class App(
         val disk: FakeTokenStorage = FakeTokenStorage(),
-        val settings: FlowSettings = FlowSettings(),
         val manual: List<Destination> = emptyList(),
         /** Revokes Twitch sign-ins over HTTP as MainActivity does, instead of the gated stand-in. */
         val twitch: TwitchDeviceAuthClient? = null,
+        failReads: Boolean = false,
     ) {
         val tokens = TokenManager(disk, StandardTestDispatcher(scheduler), SilentTokenLog)
+        val settings = FlowSettings(tokens).also { it.failReads = failReads }
         val vm = StreamViewModel(providerSettings = settings).apply {
             attachAccounts { tokens.getAccount(it)?.signInId }
         }
@@ -928,6 +1131,8 @@ class ProviderConnectionFlowTest {
         var revokeError: Throwable? = null
         /** Holds a Twitch revocation after its refresh renewed the tokens, before they are kept. */
         var beforeKeep: CompletableDeferred<Unit>? = null
+        /** Runs right before renewed Twitch tokens are kept. */
+        var onKeep: (() -> Unit)? = null
 
         init {
             val scope = CoroutineScope(StandardTestDispatcher(scheduler) + SupervisorJob())
@@ -954,25 +1159,37 @@ class ProviderConnectionFlowTest {
             return account
         }
 
-        fun disconnect(provider: StreamingProvider): Job? =
-            startProviderDisconnect(vm, tokens, provider) { account ->
+        /** Presses Disconnect, revoking as MainActivity does; [revocation], as set now, gates it. */
+        fun disconnect(provider: StreamingProvider): Job? {
+            val gate = revocation
+            return startProviderDisconnect(vm, tokens, provider) { account ->
                 revoked += account
                 val client = twitch
                 if (client != null && provider == StreamingProvider.TWITCH) {
                     try {
-                        client.revokeAccount(TWITCH_CLIENT_ID, account) { rotated ->
-                            beforeKeep?.await()
-                            tokens.retainRotatedTokens(rotated)
-                        }
+                        client.revokeAccount(
+                            TWITCH_CLIENT_ID,
+                            account,
+                            keepRotated = { rotated ->
+                                beforeKeep?.await()
+                                onKeep?.invoke()
+                                tokens.retainRotatedTokens(rotated)
+                            },
+                            beginRenewal = tokens::beginRenewal,
+                            renewalMayBeLost = tokens.renewalUnconfirmed(account.provider, account.signInId),
+                        )
                         true
+                    } catch (e: TwitchRevocationUnconfirmedException) {
+                        throw e
                     } catch (_: TwitchAuthException) {
                         false
                     }
                 } else {
                     revokeError?.let { throw it }
-                    revocation?.await() ?: true
+                    gate?.await() ?: true
                 }
             }
+        }
 
         fun toggle(provider: StreamingProvider) {
             vm.toggleDestination(assertNotNull(row(provider)).id)
@@ -993,40 +1210,45 @@ class ProviderConnectionFlowTest {
 
         fun restarted(failReads: Boolean = false) = App(
             disk = disk.restarted(),
-            settings = settings.copy().also { it.failReads = failReads },
             manual = manual,
             twitch = twitch,
+            failReads = failReads,
         )
     }
 
-    /** DataStore stand-in for the switch settings; [saved] is what is persisted. */
-    private class FlowSettings : ProviderDestinationSettings {
-        val saved = mutableMapOf<StreamingProvider, ProviderChoice>()
+    /**
+     * The destination switches as MainActivity wires them, stored in each provider's account
+     * state; [saved] is what is stored. Reads and switch writes can be made to fail.
+     */
+    private class FlowSettings(private val tokens: TokenManager) : ProviderDestinationSettings {
+        private val switches = tokens.destinationSwitches()
         var failReads = false
         var failWrites = false
-        var failClears = false
 
-        fun copy() = FlowSettings().also { it.saved.putAll(saved) }
+        val saved: Map<StreamingProvider, ProviderChoice>
+            get() = StreamingProvider.entries.mapNotNull { provider ->
+                tokens.stateOf(provider).switch?.let { provider to ProviderChoice(it.signInId, it.enabled) }
+            }.toMap()
 
         override suspend fun loadEnabled(): Map<StreamingProvider, ProviderChoice> {
             if (failReads) throw IOException("Test read error")
-            return saved.toMap()
+            return switches.loadEnabled()
         }
 
         override suspend fun setEnabled(provider: StreamingProvider, signInId: String, enabled: Boolean) {
             if (failWrites) throw IOException("Test write error")
-            saved[provider] = ProviderChoice(signInId, enabled)
+            switches.setEnabled(provider, signInId, enabled)
         }
 
-        override suspend fun clearEnabled(provider: StreamingProvider) {
-            if (failWrites || failClears) throw IOException("Test clear error")
-            saved.remove(provider)
-        }
+        override suspend fun clearEnabled(provider: StreamingProvider) = switches.clearEnabled(provider)
     }
 
     private companion object {
+        const val FLOW_SEEDS = 60
+        const val FLOW_STEPS = 40
         const val TWITCH_CLIENT_ID = "public-client"
         const val INVALID_TOKEN = """{"status":400,"message":"Invalid token"}"""
+        const val INVALID_REFRESH_TOKEN = """{"status":400,"message":"Invalid refresh token"}"""
         const val REFRESHED_TOKEN =
             """{"access_token":"new-access-token","expires_in":3600,"refresh_token":"new-refresh-token"}"""
     }

@@ -44,10 +44,12 @@ import com.ogh.app.oauth.OAuthManager
 import com.ogh.app.oauth.TokenManager
 import com.ogh.app.oauth.TwitchDeviceAuthClient
 import com.ogh.app.oauth.TwitchDeviceAuthorization
+import com.ogh.app.oauth.TwitchRevocationUnconfirmedException
 import com.ogh.app.oauth.YouTubeApiClient
 import com.ogh.app.oauth.GoogleTokenRevoker
 import com.ogh.app.data.SecureDestinationStorage
 import com.ogh.app.data.SettingsRepository
+import com.ogh.app.viewmodel.RevocationNotFinishedException
 import com.ogh.app.viewmodel.StreamViewModel
 import com.ogh.app.viewmodel.reconnectedWhilePreparingMessage
 import com.ogh.app.ui.StreamPreview
@@ -102,7 +104,7 @@ class MainActivity : ComponentActivity() {
             @Suppress("UNCHECKED_CAST")
             override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
                 val settings = SettingsRepository(applicationContext)
-                return StreamViewModel(settings, settings) as T
+                return StreamViewModel(settings, TokenManager.get(applicationContext).destinationSwitches()) as T
             }
         }
     }
@@ -865,7 +867,7 @@ class MainActivity : ComponentActivity() {
         val twitchClient = twitchAuthClient
         val tokens = tokenManager
         startProviderDisconnect(viewModel, tokens, provider) { account ->
-            revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient, tokens::retainRotatedTokens)
+            revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient, tokens)
         }
     }
 
@@ -1297,10 +1299,13 @@ internal suspend fun awaitYouTubeRefresh(
 /**
  * Disconnects [provider] in [viewModel]: the stored account, or a sign-in whose removal is still
  * pending in [tokens] (see [com.ogh.app.oauth.PendingRemoval]). While an account is stored, an
- * earlier sign-in's unfinished removal is finished first, leaving that account alone. [revokeAccess]
- * revokes the tokens [TokenManager.tokensToRevoke] gives for the sign-in, which are renewed ones
- * when a refresh made by an earlier attempt rotated them; a pending removal whose sign-in was
- * revoked already only finishes its removal. Returns null when nothing is left to disconnect.
+ * earlier sign-in's unfinished removal is finished first, leaving that account alone. The sign-in
+ * is chosen when Disconnect is pressed, from the pending removals listed then, which never include
+ * a new sign-in still being saved, and finishing an earlier one revokes only tokens its pending
+ * removal holds, never the stored account's. [revokeAccess] revokes the tokens
+ * [TokenManager.tokensToRevoke] gives for the sign-in, which are renewed ones when a refresh made
+ * by an earlier attempt rotated them; a pending removal whose sign-in was revoked already only
+ * finishes its removal. Returns null when nothing is left to disconnect.
  */
 internal fun startProviderDisconnect(
     viewModel: StreamViewModel,
@@ -1315,65 +1320,98 @@ internal fun startProviderDisconnect(
         val signInId = earlier.signInId
         return viewModel.finishPendingRemoval(
             provider,
-            revoke = { revokeSignIn(tokens, provider, signInId, revokeAccess) },
-            // Its record may already be gone with the revocation (see revokeSignIn).
-            forget = {
-                tokens.removeIfSameSignIn(provider, signInId) ||
-                    tokens.pendingRemovalsOf(provider).none { it.signInId == signInId }
-            },
+            signInId,
+            revoke = { revokeSignIn(tokens, provider, signInId, revokeAccess, pendingOnly = true) },
+            forget = { tokens.forgetRevokedPending(provider, signInId) },
         )
     }
     val signInId = account?.signInId ?: pending.firstOrNull()?.signInId ?: return null
     return viewModel.disconnectProvider(
         provider,
         signInId,
-        revoke = { revokeSignIn(tokens, provider, signInId, revokeAccess) },
+        revoke = { revokeSignIn(tokens, provider, signInId, revokeAccess, pendingOnly = false) },
         forgetAccount = { tokens.removeIfSameSignIn(provider, signInId) },
     )
 }
 
+internal const val TWITCH_REVOCATION_UNCONFIRMED_MESSAGE =
+    "Twitch could not confirm that Ogh's access was removed. Remove Ogh under Connections in your " +
+        "Twitch settings, then press Disconnect again."
+
 /**
- * Revokes what the sign-in [signInId] of [provider] left in [tokens]. Renewed tokens held only in
- * memory are written first, so a revocation that fails again can be retried after a restart too.
- * Once revoked, a pending record of that sign-in beside a newer stored account goes as well.
+ * Revokes what the sign-in [signInId] of [provider] left in [tokens]; with [pendingOnly], only
+ * tokens a pending removal of it holds. A provider whose stored state could not be read is read
+ * again instead. Once revoked, a pending removal of that sign-in beside a newer account goes as
+ * well. Throws [RevocationNotFinishedException] with a message for the user when the stored state
+ * cannot be read or Twitch could not confirm the revocation; the latter is reported once, so the
+ * next Disconnect can finish.
  */
 private suspend fun revokeSignIn(
     tokens: TokenManager,
     provider: StreamingProvider,
     signInId: String,
     revokeAccess: suspend (ProviderAccount) -> Boolean,
+    pendingOnly: Boolean,
 ): Boolean {
-    tokens.saveRetainedTokens(provider, signInId)
-    val toRevoke = tokens.tokensToRevoke(provider, signInId) ?: return true
-    if (!revokeAccess(toRevoke)) return false
+    if (signInId == TokenManager.UNREADABLE_SIGN_IN_ID) {
+        // Nothing can be revoked before the stored state can be read; once it can, what it holds
+        // is listed again, for the next Disconnect.
+        if (!tokens.readPendingAgain(provider, signInId)) {
+            throw RevocationNotFinishedException("Could not read the stored ${provider.displayName} sign-ins. Try again.")
+        }
+        throw RevocationNotFinishedException(
+            "Read the stored ${provider.displayName} sign-ins again. Disconnect what is left.",
+        )
+    }
+    val toRevoke = if (pendingOnly) {
+        tokens.pendingTokensToRevoke(provider, signInId)
+    } else {
+        tokens.tokensToRevoke(provider, signInId)
+    } ?: return true
+    val revoked = try {
+        revokeAccess(toRevoke)
+    } catch (_: TwitchRevocationUnconfirmedException) {
+        tokens.forgetLostRenewal(provider, signInId)
+        throw RevocationNotFinishedException(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE)
+    }
+    if (!revoked) return false
     tokens.forgetRevokedPending(provider, signInId)
     return true
 }
 
-/** Returns false when the provider could not revoke the account. */
+/**
+ * Returns false when the provider could not revoke the account. Throws
+ * [TwitchRevocationUnconfirmedException] when Twitch could not confirm it (see
+ * [TwitchDeviceAuthClient.revokeAccount]).
+ */
 private suspend fun revokeProviderAccess(
     account: ProviderAccount,
     twitchClientId: String?,
     googleRevoker: GoogleTokenRevoker,
     twitchClient: TwitchDeviceAuthClient,
-    keepRotated: suspend (ProviderAccount) -> Boolean,
+    tokens: TokenManager,
 ): Boolean = try {
     withContext(Dispatchers.IO) {
         when (account.provider) {
             StreamingProvider.YOUTUBE ->
                 googleRevoker.revoke(account.refreshToken ?: account.accessToken)
             StreamingProvider.TWITCH ->
-                // A refresh made to revoke rotates Twitch's single-use tokens; they are kept first,
-                // and revoked only once kept, so a retry after a failed revocation uses them.
+                // A refresh made to revoke rotates Twitch's single-use tokens; it is recorded
+                // first, the renewed tokens are kept, and revoked only once kept, so a retry after
+                // a failed revocation uses them, and a restart that lost them fails closed.
                 twitchClient.revokeAccount(
                     twitchClientId ?: error("Configure the Twitch client ID"),
                     account,
-                    keepRotated,
+                    keepRotated = tokens::retainRotatedTokens,
+                    beginRenewal = tokens::beginRenewal,
+                    renewalMayBeLost = tokens.renewalUnconfirmed(account.provider, account.signInId),
                 )
         }
     }
     true
 } catch (e: CancellationException) {
+    throw e
+} catch (e: TwitchRevocationUnconfirmedException) {
     throw e
 } catch (_: Exception) {
     false

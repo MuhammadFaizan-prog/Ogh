@@ -12,6 +12,9 @@ internal interface TokenStorage {
 
     fun read(name: String): String?
 
+    /** The names of every stored value, which are not secret; read at startup. */
+    fun names(): Set<String>
+
     /**
      * Removes the names in one change that is on disk when this returns true; a false result is
      * uncertain in the same way as [writeAll].

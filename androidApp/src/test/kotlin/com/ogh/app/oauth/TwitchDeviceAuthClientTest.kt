@@ -234,6 +234,42 @@ class TwitchDeviceAuthClientTest {
         assertEquals(2, server.requestCount)
     }
 
+    /**
+     * Review threads 5074887500 and 5073734133: the refresh token, which the exchange consumes, is
+     * exchanged only once that was recorded, so a restart knows renewed tokens may be lost.
+     */
+    @Test
+    fun revoke_neverExchangesTheRefreshTokenBeforeRecordingIt() = runBlocking<Unit> {
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+
+        assertFailsWith<TwitchAuthException> {
+            client.revokeAccount("public-client", twitchAccount(), beginRenewal = { false })
+        }
+
+        assertEquals("client_id=public-client&token=access-token", server.takeRequest().body.readUtf8())
+        assertEquals(1, server.requestCount)
+    }
+
+    /**
+     * Review threads 5074887500 and 5073734133: after an exchange whose renewed tokens were lost,
+     * Twitch rejecting the consumed refresh token does not show the grant is gone, so the
+     * revocation fails closed instead of counting as done. Without such an exchange it counts
+     * as revoked.
+     */
+    @Test
+    fun revoke_rejectedRefreshTokenAfterALostRenewal_isNotConfirmed() = runBlocking<Unit> {
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(jsonResponse(INVALID_REFRESH_TOKEN).setResponseCode(400))
+        assertFailsWith<TwitchRevocationUnconfirmedException> {
+            client.revokeAccount("public-client", twitchAccount(), renewalMayBeLost = true)
+        }
+
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(jsonResponse(INVALID_REFRESH_TOKEN).setResponseCode(400))
+        client.revokeAccount("public-client", twitchAccount(), renewalMayBeLost = false)
+        assertEquals(4, server.requestCount)
+    }
+
     private fun twitchAccount() = ProviderAccount(
         provider = StreamingProvider.TWITCH,
         accessToken = "access-token",

@@ -64,6 +64,8 @@ class StreamViewModel(
     private val providerPreferenceLock = Mutex()
     private val disconnectingProviders = mutableSetOf<StreamingProvider>()
     private val finishingRemovals = mutableSetOf<StreamingProvider>()
+    /** The earlier sign-in whose removal [finishPendingRemoval] is finishing, by provider. */
+    private val earlierRemovals = mutableMapOf<StreamingProvider, String>()
     private var destinationsRestored = false
     private var statusBeforeSwitchSaveError: String? = null
     /** Reads the sign-in of each provider's stored account, or null; set by [attachAccounts]. */
@@ -455,7 +457,9 @@ class StreamViewModel(
      */
     fun accountForPreparation(provider: StreamingProvider, account: ProviderAccount?): ProviderAccount {
         if (account == null) error("Reconnect ${provider.displayName} before going live")
-        if (account.signInId != preparedSignIns[provider]) error(reconnectedWhilePreparingMessage(provider))
+        if (account.signInId != preparedSignIns[provider] || earlierRemovals[provider] == account.signInId) {
+            error(reconnectedWhilePreparingMessage(provider))
+        }
         return account
     }
 
@@ -480,28 +484,52 @@ class StreamViewModel(
     }
 
     /**
-     * Finishes the unfinished removal of an earlier sign-in of [provider] while another account
-     * of it is stored: [revoke] revokes what that sign-in left, then [forget] removes its record.
-     * The stored account, its destination and its saved switch are left alone, and Go Live is not
-     * held up. Returns null while one is already being finished.
+     * Finishes the unfinished removal of the earlier sign-in [signInId] of [provider] while
+     * another account of it is stored: [revoke] revokes what that sign-in left, then [forget]
+     * removes its record. The stored account, its destination and its saved switch are left
+     * alone, and Go Live is not held up for them. Should [signInId] be the stored account's
+     * sign-in, Go Live is held for that provider until this ends, and it is not removed. Returns
+     * null while one is already being finished.
      */
     fun finishPendingRemoval(
         provider: StreamingProvider,
+        signInId: String,
         revoke: suspend () -> Boolean,
         forget: suspend () -> Boolean,
     ): Job? {
         if (!finishingRemovals.add(provider)) return null
+        earlierRemovals[provider] = signInId
         return viewModelScope.launch {
             try {
-                val message = when {
-                    !revoke() -> "Could not revoke ${provider.displayName} access. Check your connection and try again."
-                    !forget() -> "Could not remove the earlier ${provider.displayName} sign-in. Try again."
+                val notRemoved = "Could not remove the earlier ${provider.displayName} sign-in. Try again."
+                // The stored account is never removed through this.
+                val failure = if (storedSignIn(provider) == signInId) notRemoved else revokeFailure(provider, revoke)
+                val message = failure ?: when {
+                    storedSignIn(provider) == signInId || !forget() -> notRemoved
                     else -> "Finished removing an earlier ${provider.displayName} sign-in"
                 }
                 destinationNotices.trySend(message)
             } finally {
+                earlierRemovals -= provider
                 finishingRemovals -= provider
             }
+        }
+    }
+
+    /** Whether [provider]'s stored sign-in is one whose earlier removal is being finished. */
+    private fun storedSignInBeingRemoved(provider: StreamingProvider): Boolean =
+        earlierRemovals[provider]?.let { it == storedSignIn(provider) } == true
+
+    /**
+     * Runs [revoke] and returns null when it revoked, or the message for the user when it did not
+     * (see [RevocationNotFinishedException]).
+     */
+    private suspend fun revokeFailure(provider: StreamingProvider, revoke: suspend () -> Boolean): String? {
+        val notRevoked = "Could not revoke ${provider.displayName} access. Check your connection and try again."
+        return try {
+            if (revoke()) null else notRevoked
+        } catch (e: RevocationNotFinishedException) {
+            e.message ?: notRevoked
         }
     }
 
@@ -541,10 +569,8 @@ class StreamViewModel(
         }
         if (!started) return false
         try {
-            if (!revoke()) {
-                destinationNotices.trySend(
-                    "Could not revoke ${provider.displayName} access. Check your connection and try again.",
-                )
+            revokeFailure(provider, revoke)?.let { message ->
+                destinationNotices.trySend(message)
                 return false
             }
             return providerPreferenceLock.withLock {
@@ -717,9 +743,9 @@ class StreamViewModel(
         if (providerPreferenceLock.isLocked) return "Wait for destination settings to finish saving."
         val enabled = destinationRepository.getEnabledDestinations()
         if (enabled.isEmpty()) return "No enabled destinations. Add at least one destination."
-        // Only an enabled provider that is being disconnected holds up Go Live.
+        // Only an enabled provider whose stored sign-in is being disconnected holds up Go Live.
         enabled.firstNotNullOfOrNull { destination ->
-            providerOf(destination.type)?.takeIf { it in disconnectingProviders }
+            providerOf(destination.type)?.takeIf { it in disconnectingProviders || storedSignInBeingRemoved(it) }
         }?.let { return "Wait for ${it.displayName} to finish disconnecting." }
         return null
     }
@@ -776,7 +802,8 @@ class StreamViewModel(
      */
     private fun replacedPreparedSignIn(): String? =
         preparedSignIns.entries.firstOrNull { (provider, signInId) ->
-            providerEndpointSignIns[provider] != signInId || storedSignIn(provider) != signInId
+            providerEndpointSignIns[provider] != signInId || storedSignIn(provider) != signInId ||
+                earlierRemovals[provider] == signInId
         }?.let { (provider, _) -> reconnectedWhilePreparingMessage(provider) }
 
     /**
@@ -1065,3 +1092,9 @@ class StreamViewModel(
 /** Shown when the sign-in a preparation started with was replaced before it went live. */
 internal fun reconnectedWhilePreparingMessage(provider: StreamingProvider): String =
     "${provider.displayName} was reconnected while preparing. Go Live again."
+
+/**
+ * A revocation that did not finish, with a message for the user saying why, such as an unreadable
+ * record or a revocation the provider could not confirm.
+ */
+class RevocationNotFinishedException(message: String) : Exception(message)

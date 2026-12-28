@@ -1,5 +1,6 @@
 package com.ogh.app.oauth
 
+import com.ogh.app.data.ProviderChoice
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -7,105 +8,140 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
+import java.io.IOException
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TokenManagerTest {
 
-    /** Review thread 5069106984: the whole record, sign-in ID included, is on disk once saved. */
+    private val youtube = StreamingProvider.YOUTUBE
+    private val twitch = StreamingProvider.TWITCH
+
+    /** Review thread 5069106984: the whole state, sign-in ID included, is on disk once saved. */
     @Test
     fun savedSignIn_isDurableAndSurvivesRestart() = runTest {
         val disk = FakeTokenStorage()
         val tokens = tokenManager(disk)
-        val account = ProviderAccount(StreamingProvider.YOUTUBE, "access", "refresh", 1L, "Channel", "UC1")
+        val account = ProviderAccount(youtube, "access", "refresh", 1L, "Channel", "UC1")
 
         assertTrue(tokens.saveNewSignIn(account))
 
-        assertEquals(account, tokens.getAccount(StreamingProvider.YOUTUBE))
-        assertEquals(account, tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
-    }
-
-    @Test
-    fun failedEncryption_leavesTheStoredRecordAndAccountUnchanged() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(earlier))
-
-        disk.failEncryption = true
-        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a3", "r3", 1L)))
-
-        assertEquals(earlier, tokens.getAccount(StreamingProvider.TWITCH))
-        disk.failEncryption = false
-        assertEquals(earlier, tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
+        assertEquals(account, tokens.getAccount(youtube))
+        assertEquals(account, tokenManager(disk.restarted()).getAccount(youtube))
+        assertEquals(setOf("provider_state_YOUTUBE"), disk.restarted().keys())
     }
 
     /**
      * Review thread 5069106984: Android applies a failed commit in memory and the next commit
-     * writes it. A failed replacement sign-in must not reach disk with a later write for another
-     * provider, where its ID would not match the earlier account's Off switch after a restart.
+     * writes it. A failed write leaves the previous state, also once a later write of another
+     * provider commits, and also when it throws.
      */
     @Test
-    fun failedCommit_isRolledBackSoALaterWriteCannotPersistIt() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(earlier))
+    fun failedWrite_leavesThePreviousStateEvenWhenALaterCommitWritesMemory() = runTest {
+        for (mode in listOf("fails", "fails twice", "throws")) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val earlier = ProviderAccount(twitch, "a1", "r1", 1L)
+            assertTrue(tokens.saveNewSignIn(earlier))
 
-        disk.commitsToFail = 1
-        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a2", null, 1L, "New")))
-        assertEquals(earlier, tokens.getAccount(StreamingProvider.TWITCH))
+            when (mode) {
+                "fails" -> disk.commitsToFail = 1
+                "fails twice" -> disk.commitsToFail = 2
+                "throws" -> disk.writesToThrow = 1
+            }
+            assertFalse(tokens.saveNewSignIn(ProviderAccount(twitch, "a2", "r2", 1L)), mode)
+            assertEquals(earlier, tokens.getAccount(twitch), mode)
+            assertTrue(tokens.pendingRemovalsOf(twitch).isEmpty(), mode)
 
-        val youtube = ProviderAccount(StreamingProvider.YOUTUBE, "y1", "yr1", 1L, "Channel", "UC1")
-        assertTrue(tokens.saveNewSignIn(youtube))
-
-        val restarted = tokenManager(disk.restarted())
-        assertEquals(earlier, restarted.getAccount(StreamingProvider.TWITCH))
-        assertEquals(youtube, restarted.getAccount(StreamingProvider.YOUTUBE))
-    }
-
-    @Test
-    fun failedFirstSignIn_isRolledBackSoALaterWriteCannotPersistIt() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-
-        disk.commitsToFail = 1
-        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)))
-        assertTrue(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.YOUTUBE, "y1", "yr1", 1L)))
-
-        assertNull(tokens.getAccount(StreamingProvider.TWITCH))
-        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
+            val other = ProviderAccount(youtube, "y1", "yr1", 1L)
+            assertTrue(tokens.saveNewSignIn(other), mode)
+            val restarted = tokenManager(disk.restarted())
+            assertEquals(earlier, restarted.getAccount(twitch), mode)
+            assertTrue(restarted.pendingRemovalsOf(twitch).isEmpty(), mode)
+            assertEquals(other, restarted.getAccount(youtube), mode)
+        }
     }
 
     /**
-     * When the rollback cannot be committed either, the failed sign-in may still reach disk, so
-     * the record is dropped: a restart then finds no account instead of one that would start on.
+     * Review threads 5078426431 and 5078426444: when a write fails and writing the previous state
+     * back throws, either state may reach disk. The state that is safe either way is published
+     * and written with the next commit: no account unless both agree, and every sign-in of either
+     * kept as a pending removal, so nothing unrevoked is dropped and nothing uncertain is used.
      */
     @Test
-    fun failedRollback_dropsTheRecordInsteadOfLeavingAnUncertainOne() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(earlier))
+    fun failedWriteWhoseRestoreThrows_publishesTheStateSafeEitherWay() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val earlier = ProviderAccount(provider, "a1", "r1", 1L)
+            assertTrue(tokens.saveNewSignIn(earlier))
 
-        disk.commitsToFail = 2
-        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a2", "r2", 1L)))
-        assertNull(tokens.getAccount(StreamingProvider.TWITCH))
-        assertTrue(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.YOUTUBE, "y1", "yr1", 1L)))
+            disk.commitsToFail = 1
+            disk.beforeCommit = { disk.beforeCommit = null; disk.writesToThrow = 1 }
+            val signIn = ProviderAccount(provider, "a2", "r2", 1L)
+            assertFalse(tokens.saveNewSignIn(signIn))
 
-        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
-        assertTrue(disk.restarted().keys().none { it.startsWith("TWITCH_") })
+            val expected = setOf(PendingRemoval(earlier.signInId, earlier), PendingRemoval(signIn.signInId, signIn))
+            assertNull(tokens.getAccount(provider))
+            assertEquals(expected, tokens.pendingRemovalsOf(provider).toSet())
+            assertTrue(tokens.hasUncertainState)
+
+            val other = StreamingProvider.entries.first { it != provider }
+            assertTrue(tokens.saveNewSignIn(ProviderAccount(other, "o", "or", 1L)))
+            assertFalse(tokens.hasUncertainState)
+            val restartedDisk = disk.restarted()
+            val restarted = tokenManager(restartedDisk)
+            assertNull(restarted.getAccount(provider))
+            assertEquals(expected, restarted.pendingRemovalsOf(provider).toSet())
+
+            assertTrue(restarted.removeIfSameSignIn(provider, signIn.signInId))
+            assertTrue(restarted.removeIfSameSignIn(provider, earlier.signInId))
+            assertTrue(tokenManager(restartedDisk.restarted()).pendingRemovalsOf(provider).isEmpty())
+        }
     }
 
+    /**
+     * A new sign-in replaces the account in one commit; the earlier account, which nobody revoked,
+     * stays a pending removal holding its tokens until it is disconnected, and its switch no
+     * longer applies.
+     */
     @Test
-    fun accountWithoutSignInId_loadsWithTheLegacyId() = runTest {
+    fun replacement_keepsTheEarlierAccountAsAPendingRemoval() = runTest {
         val disk = FakeTokenStorage()
-        disk.writeAll(mapOf("YOUTUBE_access_token" to "access", "YOUTUBE_refresh_token" to "refresh"))
+        val tokens = tokenManager(disk)
+        val earlier = ProviderAccount(twitch, "a1", "r1", 1L)
+        assertTrue(tokens.saveNewSignIn(earlier))
+        tokens.destinationSwitches().setEnabled(twitch, earlier.signInId, false)
 
-        assertEquals("legacy", tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE)?.signInId)
+        val next = ProviderAccount(twitch, "a2", "r2", 1L)
+        assertTrue(tokens.saveNewSignIn(next))
+
+        assertEquals(next, tokens.getAccount(twitch))
+        assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), tokens.pendingRemovalsOf(twitch))
+        assertTrue(tokens.destinationSwitches().loadEnabled().isEmpty())
+        val restarted = tokenManager(disk.restarted())
+        assertEquals(next, restarted.getAccount(twitch))
+        assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), restarted.pendingRemovalsOf(twitch))
+    }
+
+    /** A sign-in superseded before its commit is never stored. */
+    @Test
+    fun supersededSignIn_isNeverStored() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val earlier = ProviderAccount(youtube, "a1", "r1", 1L)
+        assertTrue(tokens.saveNewSignIn(earlier))
+
+        assertFalse(tokens.saveNewSignIn(ProviderAccount(youtube, "a2", "r2", 1L)) { false })
+
+        assertEquals(earlier, tokens.getAccount(youtube))
+        assertTrue(tokens.pendingRemovalsOf(youtube).isEmpty())
+        assertEquals(earlier, tokenManager(disk.restarted()).getAccount(youtube))
     }
 
     /** Review architecture finding: a late refresh must not overwrite a newer sign-in. */
@@ -113,41 +149,36 @@ class TokenManagerTest {
     fun lateRefreshOfReplacedSignIn_isRejected() = runTest {
         val disk = FakeTokenStorage()
         val tokens = tokenManager(disk)
-        val old = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
+        val old = ProviderAccount(twitch, "a1", "r1", 1L)
         assertTrue(tokens.saveNewSignIn(old))
-        val newer = ProviderAccount(StreamingProvider.TWITCH, "a2", "r2", 1L)
+        val newer = ProviderAccount(twitch, "a2", "r2", 1L)
         assertTrue(tokens.saveNewSignIn(newer))
 
         assertFalse(tokens.replaceIfSameSignIn(old.copy(accessToken = "a1-refreshed", refreshToken = "r1-rotated")))
-        assertEquals(newer, tokens.getAccount(StreamingProvider.TWITCH))
-        assertEquals(newer, tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
+        assertEquals(newer, tokens.getAccount(twitch))
+        assertEquals(old, tokens.tokensToRevoke(twitch, old.signInId))
 
-        // A refresh of the stored sign-in, including a rotated refresh token, is saved.
         val refreshed = newer.copy(accessToken = "a2-refreshed", refreshToken = "r2-rotated", expiresAtMs = 2L)
         assertTrue(tokens.replaceIfSameSignIn(refreshed))
-        assertEquals(refreshed, tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
+        assertEquals(refreshed, tokenManager(disk.restarted()).getAccount(twitch))
     }
 
     @Test
     fun removal_isDurableAndKeepsANewerSignIn() = runTest {
         val disk = FakeTokenStorage()
         val tokens = tokenManager(disk)
-        val old = ProviderAccount(StreamingProvider.YOUTUBE, "a1", "r1", 1L)
+        val old = ProviderAccount(youtube, "a1", "r1", 1L)
         assertTrue(tokens.saveNewSignIn(old))
-        val newer = ProviderAccount(StreamingProvider.YOUTUBE, "a2", "r2", 1L)
+        val newer = ProviderAccount(youtube, "a2", "r2", 1L)
         assertTrue(tokens.saveNewSignIn(newer))
 
-        assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, old.signInId))
-        assertEquals(newer, tokens.getAccount(StreamingProvider.YOUTUBE))
-
-        disk.commitsToFail = 1
-        assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, newer.signInId))
-        assertEquals(newer, tokens.getAccount(StreamingProvider.YOUTUBE))
-        assertTrue(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "t1", "tr1", 1L)))
-        assertEquals(newer, tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
-        assertTrue(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, newer.signInId))
-        assertNull(tokens.getAccount(StreamingProvider.YOUTUBE))
-        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
+        assertTrue(tokens.removeIfSameSignIn(youtube, old.signInId))
+        assertEquals(newer, tokens.getAccount(youtube))
+        assertTrue(tokens.removeIfSameSignIn(youtube, newer.signInId))
+        assertNull(tokens.getAccount(youtube))
+        assertTrue(tokenManager(disk.restarted()).stateOf(youtube).signIns.isEmpty())
+        // Nothing of an unknown sign-in is stored once no account is.
+        assertTrue(tokens.removeIfSameSignIn(youtube, "unknown"))
     }
 
     /** A removal is reported only once it is on disk, so the caller keeps the saved switch otherwise. */
@@ -155,327 +186,241 @@ class TokenManagerTest {
     fun removalThatCannotBeCommitted_isNotReportedAsDone() = runTest {
         val disk = FakeTokenStorage()
         val tokens = tokenManager(disk)
-        val account = ProviderAccount(StreamingProvider.YOUTUBE, "a1", "r1", 1L)
+        val account = ProviderAccount(youtube, "a1", "r1", 1L)
         assertTrue(tokens.saveNewSignIn(account))
-
-        disk.commitsToFail = 3
-        assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, account.signInId))
-        assertEquals(account, tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
-
-        // Not a usable account, but still a pending removal that can be retried in this process.
-        assertNull(tokens.getAccount(StreamingProvider.YOUTUBE))
-        assertEquals(PendingRemoval(account.signInId, null), tokens.pendingRemoval(StreamingProvider.YOUTUBE))
-        assertTrue(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, account.signInId))
-        assertNull(tokens.pendingRemoval(StreamingProvider.YOUTUBE))
-        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
-    }
-
-    /**
-     * Review architecture finding (77417cb): a replacement whose save and recovery fail drops the
-     * earlier account from memory. Nobody revoked it, so its removal stays pending with its tokens
-     * until it is disconnected, even once a commit confirms the removal on disk.
-     */
-    @Test
-    fun failedReplacement_keepsTheEarlierSignInsTokensUntilItIsDisconnected() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-        val earlier = ProviderAccount(StreamingProvider.YOUTUBE, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(earlier))
-
-        disk.commitsToFail = 3
-        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.YOUTUBE, "a2", "r2", 1L)))
-        assertNull(tokens.getAccount(StreamingProvider.YOUTUBE))
-        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.YOUTUBE))
-
-        // An unrelated commit confirms the removal on disk but keeps the tokens to revoke.
-        assertTrue(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "t", "tr", 1L)))
-        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
-        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.YOUTUBE))
-
-        disk.commitsToFail = 1
-        assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, earlier.signInId))
-        assertEquals(earlier, tokens.pendingRemoval(StreamingProvider.YOUTUBE)?.accountToRevoke)
-        assertTrue(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, earlier.signInId))
-        assertNull(tokens.pendingRemoval(StreamingProvider.YOUTUBE))
-        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
-    }
-
-    /** Known gap (a226ed8): a replacement whose rollback fails but whose drop commits lost the old tokens. */
-    @Test
-    fun droppedReplacement_keepsTheEarlierSignInsTokens() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(earlier))
+        tokens.destinationSwitches().setEnabled(youtube, account.signInId, false)
 
         disk.commitsToFail = 2
-        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a2", "r2", 1L)))
+        assertFalse(tokens.removeIfSameSignIn(youtube, account.signInId))
+        assertEquals(account, tokens.getAccount(youtube))
+        assertEquals(account, tokenManager(disk.restarted()).getAccount(youtube))
+        assertEquals(ProviderChoice(account.signInId, false), tokens.destinationSwitches().loadEnabled()[youtube])
 
-        assertNull(tokens.getAccount(StreamingProvider.TWITCH))
-        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
-        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.TWITCH))
-
-        // A new sign-in of the provider becomes the account; the earlier sign-in's tokens, which
-        // nobody revoked, stay a pending removal of their own until it is disconnected.
-        val next = ProviderAccount(StreamingProvider.TWITCH, "a3", "r3", 1L)
-        assertTrue(tokens.saveNewSignIn(next))
-        assertEquals(next, tokens.getAccount(StreamingProvider.TWITCH))
-        assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), tokens.pendingRemovalsOf(StreamingProvider.TWITCH))
-        assertTrue(tokens.removeIfSameSignIn(StreamingProvider.TWITCH, earlier.signInId))
-        assertTrue(tokens.pendingRemovalsOf(StreamingProvider.TWITCH).isEmpty())
-        assertEquals(next, tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
+        assertTrue(tokens.removeIfSameSignIn(youtube, account.signInId))
+        assertNull(tokens.getAccount(youtube))
+        assertTrue(tokens.destinationSwitches().loadEnabled().isEmpty())
+        assertNull(tokenManager(disk.restarted()).getAccount(youtube))
     }
 
     /**
-     * Review thread 5073734133: tokens rotated while revoking a pending removal, which is no
-     * usable account, replace the tokens it holds for the retry and reach disk as its pending
-     * record, which a restart loads as the same pending removal and never as an account.
+     * Review thread 5078426431: finishing an earlier sign-in's removal changes only that sign-in.
+     * When its write fails, also twice, the account stays the account in this process and after
+     * a restart, and the earlier sign-in stays retryable. It never removes the account itself.
      */
     @Test
-    fun rotatedTokensOfAPendingRemoval_areKeptForItsRetry() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(earlier))
-        disk.commitsToFail = 2
-        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a2", "r2", 1L)))
-        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.TWITCH))
-
-        val rotated = earlier.copy(accessToken = "a1-new", refreshToken = "r1-new")
-        assertTrue(tokens.keepRotatedTokens(rotated))
-
-        assertNull(tokens.getAccount(StreamingProvider.TWITCH))
-        assertEquals(PendingRemoval(earlier.signInId, rotated), tokens.pendingRemoval(StreamingProvider.TWITCH))
-        val restartedDisk = disk.restarted()
-        val restarted = tokenManager(restartedDisk)
-        assertNull(restarted.getAccount(StreamingProvider.TWITCH))
-        assertEquals(PendingRemoval(earlier.signInId, rotated), restarted.pendingRemoval(StreamingProvider.TWITCH))
-
-        assertTrue(restarted.removeIfSameSignIn(StreamingProvider.TWITCH, earlier.signInId))
-        assertNull(restarted.pendingRemoval(StreamingProvider.TWITCH))
-        assertTrue(restartedDisk.restarted().keys().isEmpty())
-    }
-
-    /**
-     * Review thread 5073734128: a sign-in superseded while it is written never becomes the
-     * account on disk. A thrown encryption error while its pending copy is removed leaves that
-     * copy in storage; it stays a pending removal with its tokens and a restart never loads it
-     * as the account, even after later commits write it out.
-     */
-    @Test
-    fun supersededSignInWhoseCleanupThrows_isNeverLoadedAsTheAccount() = runTest {
+    fun earlierSignInRemoval_neverTouchesTheAccount() = runTest {
         for (provider in StreamingProvider.entries) {
             val disk = FakeTokenStorage()
             val tokens = tokenManager(disk)
             val earlier = ProviderAccount(provider, "a1", "r1", 1L)
             assertTrue(tokens.saveNewSignIn(earlier))
-            var current = true
-            disk.beforeCommit = {
-                disk.beforeCommit = null
-                current = false
-                disk.failEncryption = true
-            }
-            val superseded = ProviderAccount(provider, "a2", "r2", 1L)
+            val account = ProviderAccount(provider, "a2", "r2", 1L)
+            assertTrue(tokens.saveNewSignIn(account))
 
-            assertFalse(tokens.saveNewSignIn(superseded) { current })
-            disk.failEncryption = false
-
-            assertEquals(earlier, tokens.getAccount(provider))
-            assertEquals(PendingRemoval(superseded.signInId, superseded), tokens.pendingRemoval(provider))
-            val other = StreamingProvider.entries.first { it != provider }
-            assertTrue(tokens.saveNewSignIn(ProviderAccount(other, "o", "or", 1L)))
+            disk.commitsToFail = 2
+            assertFalse(tokens.forgetRevokedPending(provider, earlier.signInId))
+            assertEquals(account, tokens.getAccount(provider))
+            assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), tokens.pendingRemovalsOf(provider))
             val restarted = tokenManager(disk.restarted())
-            assertEquals(earlier, restarted.getAccount(provider))
-            assertEquals(PendingRemoval(superseded.signInId, superseded), restarted.pendingRemoval(provider))
-        }
-    }
+            assertEquals(account, restarted.getAccount(provider))
+            assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), restarted.pendingRemovalsOf(provider))
 
-    /**
-     * Review thread 5074887463: when the commit that accepts a new sign-in throws, the sign-in
-     * stays a pending removal holding its tokens, beside one left earlier by a superseded
-     * sign-in, in this process and after a restart. Neither is ever loaded as the account, and
-     * each can be disconnected without touching the stored account.
-     */
-    @Test
-    fun throwingAcceptance_keepsTheSignInPendingBesideAnEarlierLeftover() = runTest {
-        for (provider in StreamingProvider.entries) {
-            val disk = FakeTokenStorage()
-            val tokens = tokenManager(disk)
-            val earlier = ProviderAccount(provider, "a1", "r1", 1L)
-            assertTrue(tokens.saveNewSignIn(earlier))
-            val leftover = leaveSupersededSignIn(disk, tokens, provider)
-
-            // The pending record is written; encrypting the acceptance then throws.
-            disk.beforeCommit = {
-                disk.beforeCommit = null
-                disk.failEncryption = true
-            }
-            val signIn = ProviderAccount(provider, "a3", "r3", 1L)
-            assertFalse(tokens.saveNewSignIn(signIn))
-            disk.failEncryption = false
-
-            val expected = listOf(PendingRemoval(leftover.signInId, leftover), PendingRemoval(signIn.signInId, signIn))
-            assertEquals(earlier, tokens.getAccount(provider))
-            assertEquals(expected, tokens.pendingRemovalsOf(provider))
-            val other = StreamingProvider.entries.first { it != provider }
-            assertTrue(tokens.saveNewSignIn(ProviderAccount(other, "o", "or", 1L)))
-            val restartedDisk = disk.restarted()
-            val restarted = tokenManager(restartedDisk)
-            assertEquals(earlier, restarted.getAccount(provider))
-            assertEquals(expected, restarted.pendingRemovalsOf(provider))
-
-            assertTrue(restarted.removeIfSameSignIn(provider, signIn.signInId))
-            assertTrue(restarted.removeIfSameSignIn(provider, leftover.signInId))
-            assertEquals(earlier, restarted.getAccount(provider))
-            assertTrue(restarted.pendingRemovalsOf(provider).isEmpty())
-            val clean = tokenManager(restartedDisk.restarted())
-            assertEquals(earlier, clean.getAccount(provider))
+            assertFalse(tokens.forgetRevokedPending(provider, account.signInId))
+            assertNull(tokens.pendingTokensToRevoke(provider, account.signInId))
+            assertTrue(tokens.forgetRevokedPending(provider, earlier.signInId))
+            assertEquals(account, tokens.getAccount(provider))
+            val clean = tokenManager(disk.restarted())
+            assertEquals(account, clean.getAccount(provider))
             assertTrue(clean.pendingRemovalsOf(provider).isEmpty())
         }
     }
 
     /**
-     * Review thread 5074887474: after a restart, a stored account and a leftover sign-in awaiting
-     * revocation coexist. A refresh of the account whose commit fails is rolled back without
-     * removing the leftover's record, so it is still pending after a second restart.
+     * Review thread 5078426454: a stored state that cannot be read is kept as it is, its provider
+     * lists an unreadable unfinished removal, and nothing overwrites it; once it can be read
+     * again, everything in it is back.
      */
     @Test
-    fun failedRefreshRollback_keepsALeftoverSignInAcrossRestart() = runTest {
-        val disk = FakeTokenStorage()
-        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        val leftover = tokenManager(disk).let { tokens ->
-            assertTrue(tokens.saveNewSignIn(earlier))
-            leaveSupersededSignIn(disk, tokens, StreamingProvider.TWITCH)
-        }
-        val restartedDisk = disk.restarted()
-        val tokens = tokenManager(restartedDisk)
-        assertEquals(listOf(PendingRemoval(leftover.signInId, leftover)), tokens.pendingRemovalsOf(StreamingProvider.TWITCH))
-
-        restartedDisk.commitsToFail = 1
-        assertFalse(tokens.replaceIfSameSignIn(earlier.copy(accessToken = "a1-new", refreshToken = "r1-new")))
-        assertEquals(earlier, tokens.getAccount(StreamingProvider.TWITCH))
-        // A later commit writes everything Android holds in memory.
-        assertTrue(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.YOUTUBE, "y", "yr", 1L)))
-
-        val again = tokenManager(restartedDisk.restarted())
-        assertEquals(earlier, again.getAccount(StreamingProvider.TWITCH))
-        assertEquals(listOf(PendingRemoval(leftover.signInId, leftover)), again.pendingRemovalsOf(StreamingProvider.TWITCH))
-    }
-
-    /**
-     * Review architecture finding (f04c659, minor): a new sign-in never overwrites the pending
-     * record of a leftover sign-in recovered after a restart, so its tokens can still be revoked.
-     */
-    @Test
-    fun newSignIn_keepsARecoveredLeftoverSignIn() = runTest {
+    fun unreadableState_isKeptListedAndNeverOverwritten() = runTest {
         for (provider in StreamingProvider.entries) {
             val disk = FakeTokenStorage()
             val earlier = ProviderAccount(provider, "a1", "r1", 1L)
-            val leftover = tokenManager(disk).let { tokens ->
-                assertTrue(tokens.saveNewSignIn(earlier))
-                leaveSupersededSignIn(disk, tokens, provider)
+            val account = ProviderAccount(provider, "a2", "r2", 1L)
+            tokenManager(disk).let {
+                assertTrue(it.saveNewSignIn(earlier))
+                assertTrue(it.saveNewSignIn(account))
             }
-            val restartedDisk = disk.restarted()
+            val restartedDisk = disk.restarted().also { it.unreadable += "provider_state_${provider.name}" }
             val tokens = tokenManager(restartedDisk)
 
-            val next = ProviderAccount(provider, "a3", "r3", 1L)
-            assertTrue(tokens.saveNewSignIn(next))
+            assertFalse(tokens.accountsLoadedSuccessfully)
+            assertNull(tokens.getAccount(provider))
+            assertEquals(
+                listOf(PendingRemoval(TokenManager.UNREADABLE_SIGN_IN_ID, null, unreadable = true)),
+                tokens.pendingRemovalsOf(provider),
+            )
+            assertFalse(tokens.saveNewSignIn(ProviderAccount(provider, "a3", "r3", 1L)))
+            assertFalse(tokens.removeIfSameSignIn(provider, TokenManager.UNREADABLE_SIGN_IN_ID))
+            assertFailsWith<IOException> { tokens.destinationSwitches().loadEnabled() }
+            assertFalse(tokens.readPendingAgain(provider, TokenManager.UNREADABLE_SIGN_IN_ID))
+            val other = StreamingProvider.entries.first { it != provider }
+            assertTrue(tokens.saveNewSignIn(ProviderAccount(other, "o", "or", 1L)))
 
-            assertEquals(next, tokens.getAccount(provider))
-            assertEquals(listOf(PendingRemoval(leftover.signInId, leftover)), tokens.pendingRemovalsOf(provider))
-            val again = tokenManager(restartedDisk.restarted())
-            assertEquals(next, again.getAccount(provider))
-            assertEquals(listOf(PendingRemoval(leftover.signInId, leftover)), again.pendingRemovalsOf(provider))
+            assertEquals(account, tokenManager(restartedDisk.restarted()).getAccount(provider))
+            restartedDisk.unreadable.clear()
+            assertTrue(tokens.readPendingAgain(provider, TokenManager.UNREADABLE_SIGN_IN_ID))
+            assertEquals(account, tokens.getAccount(provider))
+            assertEquals(listOf(PendingRemoval(earlier.signInId, earlier)), tokens.pendingRemovalsOf(provider))
         }
     }
 
     /**
-     * Review architecture finding (f04c659, major): tokens renewed while revoking a sign-in that
-     * a new sign-in replaced meanwhile are kept as a pending removal of their own, on disk, and
-     * never written over the replacement. Removing them leaves the replacement alone.
+     * Review thread 5074887500: renewed tokens are stored before they are revoked; when they
+     * cannot be stored, they are reported as not kept, so they are never revoked, and the stored
+     * tokens are as they were.
      */
     @Test
-    fun rotatedTokensOfAReplacedSignIn_areKeptOnTheirOwn() = runTest {
-        val disk = FakeTokenStorage()
-        val tokens = tokenManager(disk)
-        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(earlier))
-        val replacement = ProviderAccount(StreamingProvider.TWITCH, "a2", "r2", 1L)
-        assertTrue(tokens.saveNewSignIn(replacement))
+    fun renewedTokens_areStoredBeforeRevocationOrReportedNotKept() = runTest {
+        for (replaced in listOf(false, true)) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val stored = ProviderAccount(twitch, "a1", "r1", 1L)
+            assertTrue(tokens.saveNewSignIn(stored))
+            if (replaced) assertTrue(tokens.saveNewSignIn(ProviderAccount(twitch, "b1", "s1", 1L)))
+            val rotated = stored.copy(accessToken = "a1-new", refreshToken = "r1-new", expiresAtMs = 2L)
 
-        val rotated = earlier.copy(accessToken = "a1-new", refreshToken = "r1-new")
-        assertTrue(tokens.keepRotatedTokens(rotated))
+            disk.commitsToFail = 1
+            assertFalse(tokens.retainRotatedTokens(rotated))
+            assertEquals(stored, tokens.tokensToRevoke(twitch, stored.signInId))
 
-        assertEquals(replacement, tokens.getAccount(StreamingProvider.TWITCH))
-        assertEquals(rotated, tokens.tokensToRevoke(StreamingProvider.TWITCH, earlier.signInId))
-        assertEquals(replacement, tokens.tokensToRevoke(StreamingProvider.TWITCH, replacement.signInId))
-        val restartedDisk = disk.restarted()
-        val restarted = tokenManager(restartedDisk)
-        assertEquals(replacement, restarted.getAccount(StreamingProvider.TWITCH))
-        assertEquals(listOf(PendingRemoval(earlier.signInId, rotated)), restarted.pendingRemovalsOf(StreamingProvider.TWITCH))
-
-        assertTrue(restarted.removeIfSameSignIn(StreamingProvider.TWITCH, earlier.signInId))
-        assertEquals(replacement, restarted.getAccount(StreamingProvider.TWITCH))
-        assertTrue(restarted.pendingRemovalsOf(StreamingProvider.TWITCH).isEmpty())
-        val clean = tokenManager(restartedDisk.restarted())
-        assertEquals(replacement, clean.getAccount(StreamingProvider.TWITCH))
-        assertTrue(clean.pendingRemovalsOf(StreamingProvider.TWITCH).isEmpty())
+            assertTrue(tokens.retainRotatedTokens(rotated))
+            assertEquals(rotated, tokens.tokensToRevoke(twitch, stored.signInId))
+            assertEquals(rotated, tokenManager(disk.restarted()).tokensToRevoke(twitch, stored.signInId))
+            assertEquals(replaced, tokens.getAccount(twitch) != rotated)
+        }
     }
 
     /**
-     * Review thread 5074887500: when renewed tokens cannot be saved, they are still held in
-     * memory as the tokens that revoke their sign-in, never the consumed ones, and the next
-     * attempt writes them, so a restart keeps them too.
+     * Review threads 5074887500 and 5073734133: before a revocation exchanges a refresh token,
+     * that is stored with the sign-in. Until renewed tokens of it are stored, also after a failed
+     * save of them and a restart, a rejected refresh token does not count as revoked; the mark
+     * goes once renewed tokens are stored or the user was told.
      */
     @Test
-    fun rotatedTokensWhoseSaveFails_areHeldAndThenSaved() = runTest {
+    fun renewalMark_survivesRestartUntilRenewedTokensAreStored() = runTest {
+        for (replaced in listOf(false, true)) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val stored = ProviderAccount(twitch, "a1", "r1", 1L)
+            assertTrue(tokens.saveNewSignIn(stored))
+            if (replaced) assertTrue(tokens.saveNewSignIn(ProviderAccount(twitch, "b1", "s1", 1L)))
+            assertFalse(tokens.renewalUnconfirmed(twitch, stored.signInId))
+
+            assertTrue(tokens.beginRenewal(stored))
+            assertTrue(tokens.renewalUnconfirmed(twitch, stored.signInId))
+            disk.commitsToFail = 1
+            assertFalse(tokens.keepRotatedTokens(stored.copy(accessToken = "a1-new", refreshToken = "r1-new")))
+
+            val crashed = tokenManager(disk.restarted())
+            assertEquals(stored, crashed.tokensToRevoke(twitch, stored.signInId))
+            assertTrue(crashed.renewalUnconfirmed(twitch, stored.signInId))
+            assertTrue(crashed.forgetLostRenewal(twitch, stored.signInId))
+            assertFalse(crashed.renewalUnconfirmed(twitch, stored.signInId))
+
+            val renewed = stored.copy(accessToken = "a1-next", refreshToken = "r1-next")
+            assertTrue(tokens.keepRotatedTokens(renewed))
+            assertFalse(tokens.renewalUnconfirmed(twitch, stored.signInId))
+            assertFalse(tokenManager(disk.restarted()).renewalUnconfirmed(twitch, stored.signInId))
+        }
+    }
+
+    /** A new sign-in's switch starts on; a switch applies only to its sign-in and goes with it. */
+    @Test
+    fun switch_appliesOnlyToItsSignInAndGoesWithIt() = runTest {
         val disk = FakeTokenStorage()
         val tokens = tokenManager(disk)
-        val stored = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
-        assertTrue(tokens.saveNewSignIn(stored))
-        val rotated = stored.copy(accessToken = "a1-new", refreshToken = "r1-new", expiresAtMs = 2L)
+        val switches = tokens.destinationSwitches()
+        val account = ProviderAccount(youtube, "a1", "r1", 1L)
+        assertTrue(tokens.saveNewSignIn(account))
+
+        switches.setEnabled(youtube, account.signInId, false)
+        assertEquals(mapOf(youtube to ProviderChoice(account.signInId, false)), switches.loadEnabled())
+        assertFailsWith<IOException> { switches.setEnabled(youtube, "another", true) }
+        assertEquals(ProviderChoice(account.signInId, false), tokenManager(disk.restarted()).destinationSwitches().loadEnabled()[youtube])
 
         disk.commitsToFail = 1
-        assertFalse(tokens.keepRotatedTokens(rotated))
+        assertFailsWith<IOException> { switches.setEnabled(youtube, account.signInId, true) }
+        assertEquals(ProviderChoice(account.signInId, false), switches.loadEnabled()[youtube])
 
-        assertEquals(stored, tokens.getAccount(StreamingProvider.TWITCH))
-        assertEquals(rotated, tokens.tokensToRevoke(StreamingProvider.TWITCH, stored.signInId))
-        assertEquals(stored, tokenManager(disk.restarted()).getAccount(StreamingProvider.TWITCH))
-
-        assertTrue(tokens.saveRetainedTokens(StreamingProvider.TWITCH, stored.signInId))
-
-        assertEquals(rotated, tokens.getAccount(StreamingProvider.TWITCH))
-        assertTrue(tokens.pendingRemovalsOf(StreamingProvider.TWITCH).isEmpty())
-        val restarted = tokenManager(disk.restarted())
-        assertEquals(rotated, restarted.getAccount(StreamingProvider.TWITCH))
-        assertEquals(rotated, restarted.tokensToRevoke(StreamingProvider.TWITCH, stored.signInId))
+        assertTrue(tokens.removeIfSameSignIn(youtube, account.signInId))
+        assertTrue(switches.loadEnabled().isEmpty())
+        switches.clearEnabled(youtube)
+        assertTrue(tokenManager(disk.restarted()).destinationSwitches().loadEnabled().isEmpty())
     }
 
     /**
-     * Leaves a sign-in of [provider] that was superseded while it was written and whose cleanup
-     * threw: its pending record stays on disk beside the stored account. Returns that sign-in.
+     * Earlier versions stored the account and each unfinished sign-in in separate values. They are
+     * converted into one state, as the account and pending removals, and removed with the next
+     * commit; an account without a sign-in ID gets the legacy one.
      */
-    private suspend fun leaveSupersededSignIn(
-        disk: FakeTokenStorage,
-        tokens: TokenManager,
-        provider: StreamingProvider,
-    ): ProviderAccount {
-        var current = true
-        disk.beforeCommit = {
-            disk.beforeCommit = null
-            current = false
-            disk.failEncryption = true
-        }
-        val superseded = ProviderAccount(provider, "a2", "r2", 1L)
-        assertFalse(tokens.saveNewSignIn(superseded) { current })
-        disk.failEncryption = false
-        // Written out with the next commit, as any record Android holds in memory.
-        val other = StreamingProvider.entries.first { it != provider }
-        assertTrue(tokens.saveNewSignIn(ProviderAccount(other, "x", "xr", 1L)))
-        return superseded
+    @Test
+    fun legacyValues_migrateIntoOneState() = runTest {
+        val disk = FakeTokenStorage()
+        disk.writeAll(
+            mapOf(
+                "TWITCH_access_token" to "a1",
+                "TWITCH_refresh_token" to "r1",
+                "TWITCH_expires_at" to "5",
+                "TWITCH_user_name" to "User",
+                "TWITCH_channel_id" to "C1",
+                "pending_p1_TWITCH_access_token" to "p-access",
+                "pending_p1_TWITCH_refresh_token" to "p-refresh",
+                "pending_TWITCH_sign_in_ids" to "p1",
+                "YOUTUBE_access_token" to "y1",
+                "YOUTUBE_sign_in_id" to "s-yt",
+            ),
+        )
+        val tokens = tokenManager(disk.restarted())
+
+        val account = ProviderAccount(twitch, "a1", "r1", 5L, "User", "C1", signInId = "legacy")
+        val pending = ProviderAccount(twitch, "p-access", "p-refresh", 0L, signInId = "p1")
+        assertEquals(account, tokens.getAccount(twitch))
+        assertEquals(listOf(PendingRemoval("p1", pending)), tokens.pendingRemovalsOf(twitch))
+        assertEquals("s-yt", tokens.getAccount(youtube)?.signInId)
+
+        val migrated = disk.restarted()
+        val written = tokenManager(migrated)
+        assertTrue(written.saveNewSignIn(ProviderAccount(twitch, "a2", "r2", 1L)))
+        assertTrue(written.replaceIfSameSignIn(written.getAccount(youtube)!!.copy(accessToken = "y2")))
+        assertEquals(setOf("provider_state_TWITCH", "provider_state_YOUTUBE"), migrated.restarted().keys())
+        val after = tokenManager(migrated.restarted())
+        assertEquals(listOf("p1", "legacy"), after.pendingRemovalsOf(twitch).map { it.signInId })
+    }
+
+    /**
+     * Review architecture finding (b762838, minor): an account an older build stored after
+     * running in place of this one is taken as a new sign-in, so the switch saved for the
+     * account this build stored never applies to it, and that account stays revocable.
+     */
+    @Test
+    fun accountAnOlderBuildStored_isANewSignIn() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val stored = ProviderAccount(youtube, "a1", "r1", 1L, "Channel", "UC1")
+        assertTrue(tokens.saveNewSignIn(stored))
+        tokens.destinationSwitches().setEnabled(youtube, stored.signInId, false)
+
+        val olderBuild = disk.restarted()
+        olderBuild.writeAll(mapOf("YOUTUBE_access_token" to "other-access", "YOUTUBE_channel_id" to "UC2"))
+
+        val upgraded = tokenManager(olderBuild.restarted())
+        val account = upgraded.getAccount(youtube)
+        assertEquals("other-access", account?.accessToken)
+        assertNotEquals(stored.signInId, account?.signInId)
+        assertTrue(upgraded.destinationSwitches().loadEnabled().isEmpty())
+        assertEquals(listOf(PendingRemoval(stored.signInId, stored)), upgraded.pendingRemovalsOf(youtube))
     }
 
     private fun TestScope.tokenManager(disk: FakeTokenStorage) =
         TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog)
-
 }
