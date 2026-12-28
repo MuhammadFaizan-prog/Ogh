@@ -87,7 +87,11 @@ internal class OghDeviceDriver {
 
     fun removeProviderAccounts() {
         val tokenManager = TokenManager.get(targetContext)
-        runBlocking { StreamingProvider.entries.forEach { tokenManager.removeAccount(it) } }
+        runBlocking {
+            StreamingProvider.entries.forEach { provider ->
+                check(tokenManager.removeAccount(provider)) { "Could not remove the ${provider.displayName} account" }
+            }
+        }
     }
 
     /** Seeds silent settings (audio off avoids RECORD_AUDIO / extra projection prompts). */

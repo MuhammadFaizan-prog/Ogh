@@ -99,7 +99,7 @@ class TokenManager internal constructor(
 
     /** Called with [lock] held. */
     private fun writeAccount(store: TokenStorage, account: ProviderAccount): Boolean {
-        if (!commitRecord(store, account.provider, recordOf(account))) return false
+        if (commitRecord(store, account.provider, recordOf(account)) != Commit.WRITTEN) return false
         _accounts.update { it + (account.provider to account) }
         log.info("Account saved: ${account.provider.displayName}")
         return true
@@ -107,9 +107,12 @@ class TokenManager internal constructor(
 
     /** Called with [lock] held, or during construction. */
     private fun removeStoredAccount(store: TokenStorage, provider: StreamingProvider): Boolean {
-        if (!commitRecord(store, provider, accountKeys(provider).associateWith { null })) {
+        when (commitRecord(store, provider, accountKeys(provider).associateWith { null })) {
+            Commit.WRITTEN -> Unit
             // Dropping an uncertain record (see commitRecord) is the removal that was asked for.
-            return _accounts.value[provider] == null
+            Commit.DROPPED -> return true
+            // The record may still be on disk, so its saved switch must stay.
+            Commit.ROLLED_BACK, Commit.UNCERTAIN -> return false
         }
         _accounts.update { it - provider }
         log.info("Account removed: ${provider.displayName}")
@@ -131,22 +134,34 @@ class TokenManager internal constructor(
         store: TokenStorage,
         provider: StreamingProvider,
         values: Map<String, String?>,
-    ): Boolean {
-        if (store.writeAll(values)) return true
+    ): Commit {
+        if (store.writeAll(values)) return Commit.WRITTEN
         val published = _accounts.value[provider]
         val restore = published?.let(::recordOf) ?: accountKeys(provider).associateWith { null }
         val restored = runCatching { store.writeAll(restore) }
             .onFailure { log.error("Failed to restore the ${provider.displayName} account", it) }
             .getOrDefault(false)
-        if (!restored) {
-            runCatching { store.removeAll(accountKeys(provider)) }
-                .onFailure { log.error("Failed to remove the ${provider.displayName} account", it) }
-            if (published != null) {
-                _accounts.update { it - provider }
-                log.info("Account dropped after a failed write: ${provider.displayName}")
-            }
+        if (restored) return Commit.ROLLED_BACK
+        val dropped = runCatching { store.removeAll(accountKeys(provider)) }
+            .onFailure { log.error("Failed to remove the ${provider.displayName} account", it) }
+            .getOrDefault(false)
+        if (published != null) {
+            _accounts.update { it - provider }
+            log.info("Account dropped after a failed write: ${provider.displayName}")
         }
-        return false
+        return if (dropped) Commit.DROPPED else Commit.UNCERTAIN
+    }
+
+    /** How [commitRecord] left a record. */
+    private enum class Commit {
+        /** The new values are on disk. */
+        WRITTEN,
+        /** The published record is on disk again. */
+        ROLLED_BACK,
+        /** The record is removed from disk. */
+        DROPPED,
+        /** Nothing could be committed; disk may hold the published record or the failed change. */
+        UNCERTAIN,
     }
 
     private fun recordOf(account: ProviderAccount): Map<String, String?> {

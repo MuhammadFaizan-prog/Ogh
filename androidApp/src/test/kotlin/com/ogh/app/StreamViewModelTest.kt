@@ -35,6 +35,7 @@ import kotlinx.coroutines.test.setMain
 import java.io.IOException
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -1137,6 +1138,210 @@ class StreamViewModelTest {
             assertTrue(vm.destinationRepository.destinations.value.isEmpty())
             assertNull(store.saved[StreamingProvider.YOUTUBE])
             assertEquals("Disconnected from YouTube", vm.destinationMessages.first())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /**
+     * Review thread 5070736052: a YouTube channel lookup that finishes after a newer sign-in
+     * completed must not replace that sign-in or turn its destination back on.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSignIn_supersededCompletionIsNotSaved() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val accounts = FakeAccounts()
+            val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            val saved = mutableListOf<ProviderAccount>()
+            val save: suspend (ProviderAccount) -> Boolean = { account ->
+                saved += account
+                accounts.signIns[account.provider] = account.signInId
+                true
+            }
+            val lookupA = CompletableDeferred<ProviderAccount>()
+            vm.completeProviderSignIn(StreamingProvider.YOUTUBE, resolveAccount = { lookupA.await() }, saveAccount = save)
+            runCurrent()
+
+            val accountB = ProviderAccount(StreamingProvider.YOUTUBE, "access-b", "refresh-b", 1L, "B")
+            vm.completeProviderSignIn(StreamingProvider.YOUTUBE, resolveAccount = { accountB }, saveAccount = save)
+            advanceUntilIdle()
+            val row = vm.destinationRepository.destinations.value.single()
+            vm.toggleDestination(row.id)
+            advanceUntilIdle()
+
+            lookupA.complete(ProviderAccount(StreamingProvider.YOUTUBE, "access-a", "refresh-a", 1L, "A"))
+            advanceUntilIdle()
+
+            assertEquals(listOf(accountB), saved)
+            assertEquals(accountB.signInId, accounts.signIns[StreamingProvider.YOUTUBE])
+            assertFalse(vm.destinationRepository.destinations.value.single().enabled)
+            assertEquals(ProviderChoice(accountB.signInId, false), store.saved[StreamingProvider.YOUTUBE])
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /**
+     * Review thread 5070736052: a newer sign-in or a disconnect makes a pending attempt stale, so
+     * it neither saves nor runs its failure cleanup; the current attempt still does.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSignIn_newerSignInOrDisconnectSupersedesPendingAttempt() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val accounts = FakeAccounts()
+            val stored = accounts.signIn(StreamingProvider.YOUTUBE)
+            val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+
+            // A disconnect started after the attempt makes its late success stale.
+            val lookup = CompletableDeferred<ProviderAccount>()
+            vm.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                resolveAccount = { lookup.await() },
+                saveAccount = { error("A superseded attempt saves nothing") },
+            )
+            runCurrent()
+            assertTrue(
+                vm.removeProviderDestination(
+                    StreamingProvider.YOUTUBE,
+                    stored,
+                    forgetAccount = { accounts.remove(StreamingProvider.YOUTUBE) },
+                ),
+            )
+            assertEquals("Disconnected from YouTube", vm.destinationMessages.first())
+            lookup.complete(ProviderAccount(StreamingProvider.YOUTUBE, "access", "refresh", 1L))
+            advanceUntilIdle()
+            assertNull(accounts.signIns[StreamingProvider.YOUTUBE])
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+
+            // A newer sign-in makes an earlier failing attempt stale: no cleanup, no message.
+            val failing = CompletableDeferred<Unit>()
+            var earlierWasCurrent: Boolean? = null
+            vm.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                resolveAccount = { isCurrent ->
+                    failing.await()
+                    earlierWasCurrent = isCurrent()
+                    throw IOException("Earlier lookup failed")
+                },
+                saveAccount = { error("A failed lookup stores nothing") },
+            )
+            runCurrent()
+            val newer = CompletableDeferred<Unit>()
+            var newerWasCurrent: Boolean? = null
+            vm.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                resolveAccount = { isCurrent ->
+                    newer.await()
+                    newerWasCurrent = isCurrent()
+                    throw IOException("Could not load the YouTube channel")
+                },
+                saveAccount = { error("A failed lookup stores nothing") },
+            )
+            runCurrent()
+            failing.complete(Unit)
+            advanceUntilIdle()
+            newer.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(false, earlierWasCurrent)
+            assertEquals(true, newerWasCurrent)
+            assertEquals("Could not load the YouTube channel", vm.destinationMessages.first())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /**
+     * Review thread 5070736041: when storage drops an account, its row is removed once the
+     * session no longer locks the list, and the session's list is kept until then.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerAccountDroppedByStorage_rowIsRemovedOnceTheSessionEnds() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val accounts = FakeAccounts().apply { signIn(StreamingProvider.YOUTUBE) }
+            val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
+            vm.addDestination("Manual", "rtmps://example.com/live", "fake-key")
+            val manual = vm.destinationRepository.destinations.value.single()
+            vm.restoreDestinations(listOf(manual))
+            assertTrue(vm.beginPreparing())
+            val sessionList = vm.destinationRepository.destinations.value
+
+            accounts.remove(StreamingProvider.YOUTUBE)
+            vm.dropDestinationsWithoutAccount()
+            assertEquals(sessionList, vm.destinationRepository.destinations.value)
+
+            vm.preparationFailed("Reconnect YouTube before going live")
+            vm.dropDestinationsWithoutAccount()
+            assertEquals(listOf(manual), vm.destinationRepository.destinations.value)
+            assertNull(vm.validateForStreaming())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** Review thread 5070736041: a row whose account is gone can still be switched off. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerRowWithoutAccount_canBeSwitchedOff() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val accounts = FakeAccounts().apply { signIn(StreamingProvider.TWITCH) }
+            val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            val row = vm.destinationRepository.destinations.value.single()
+
+            accounts.remove(StreamingProvider.TWITCH)
+            vm.toggleDestination(row.id)
+            runCurrent()
+
+            assertFalse(vm.destinationRepository.getById(row.id)!!.enabled)
+            assertNull(store.saved[StreamingProvider.TWITCH])
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /**
+     * Review architecture finding (fce51d5): a sign-in that replaces an enabled one while Go Live
+     * prepares must not supply that preparation's credentials.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun goLive_usesOnlyTheSignInShownWhenPreparationStarted() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val accounts = FakeAccounts()
+            val shown = accounts.signIn(StreamingProvider.TWITCH)
+            val vm = StreamViewModel(providerSettings = FakeProviderSettings()).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            assertTrue(vm.beginPreparing())
+
+            val replacement = ProviderAccount(StreamingProvider.TWITCH, "access-b", "refresh-b", 1L)
+            accounts.signIns[StreamingProvider.TWITCH] = replacement.signInId
+            assertTrue(vm.addProviderDestination(StreamingProvider.TWITCH, replacement.signInId))
+
+            val error = assertFailsWith<IllegalStateException> {
+                vm.accountForPreparation(StreamingProvider.TWITCH, replacement)
+            }
+            assertEquals("Twitch was reconnected while preparing. Go Live again.", error.message)
+            val original = ProviderAccount(StreamingProvider.TWITCH, "access-a", "refresh-a", 1L, signInId = shown)
+            assertEquals(original, vm.accountForPreparation(StreamingProvider.TWITCH, original))
+            assertEquals(
+                "Reconnect Twitch before going live",
+                assertFailsWith<IllegalStateException> { vm.accountForPreparation(StreamingProvider.TWITCH, null) }.message,
+            )
         } finally {
             Dispatchers.resetMain()
         }

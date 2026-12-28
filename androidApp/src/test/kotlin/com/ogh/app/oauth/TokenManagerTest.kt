@@ -150,6 +150,20 @@ class TokenManagerTest {
         assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
     }
 
+    /** A removal is reported only once it is on disk, so the caller keeps the saved switch otherwise. */
+    @Test
+    fun removalThatCannotBeCommitted_isNotReportedAsDone() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val account = ProviderAccount(StreamingProvider.YOUTUBE, "a1", "r1", 1L)
+        assertTrue(tokens.saveNewSignIn(account))
+
+        disk.commitsToFail = 3
+        assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, account.signInId))
+
+        assertEquals(account, tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
+    }
+
     private fun TestScope.tokenManager(disk: FakeTokenStorage) =
         TokenManager(disk, StandardTestDispatcher(testScheduler), SilentLog)
 

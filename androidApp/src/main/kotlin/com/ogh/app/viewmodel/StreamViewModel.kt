@@ -41,6 +41,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.logging.Level
 import java.util.logging.Logger
 
@@ -73,6 +74,14 @@ class StreamViewModel(
      */
     private val connectionsAfterSession = mutableMapOf<StreamingProvider, String>()
     private var connectionsAfterSessionJob: Job? = null
+    /**
+     * The current sign-in attempt of each provider. A newer sign-in or a disconnect replaces it,
+     * so an earlier attempt that finishes later neither saves nor cleans up.
+     */
+    private val signInAttempts = ConcurrentHashMap<StreamingProvider, Any>()
+    /** The sign-in of each enabled provider destination when Go Live began preparing. */
+    @Volatile
+    private var preparedSignIns: Map<StreamingProvider, String> = emptyMap()
     private val destinationNotices = Channel<String>(Channel.BUFFERED)
     val destinationMessages = destinationNotices.receiveAsFlow()
 
@@ -203,7 +212,13 @@ class StreamViewModel(
                 val current = destinationRepository.getById(id) ?: return@withLock
                 // The switch applies to the account that would go live now, so it is saved for
                 // that sign-in and the row belongs to it from here on.
-                val signInId = storedSignIn(provider) ?: return@withLock
+                val signInId = storedSignIn(provider)
+                if (signInId == null) {
+                    // Its account is gone, so there is no sign-in to save a switch for; switching
+                    // the row off still keeps it out of Go Live.
+                    if (current.enabled) destinationRepository.updateDestination(current.copy(enabled = false))
+                    return@withLock
+                }
                 val enabled = !current.enabled
                 val saveError = switchSaveError(provider)
                 try {
@@ -338,31 +353,85 @@ class StreamViewModel(
      * [resolveAccount] waits for the new sign-in's account, such as a YouTube channel lookup or a
      * Twitch approval, and throws with a message for the user when it fails. [saveAccount]
      * stores it; a new Activity reads the stored account from the process-wide store.
+     *
+     * Each call is the current attempt of [provider] until a newer sign-in or a disconnect starts.
+     * [resolveAccount] receives a check of that, to run its failure cleanup only while current;
+     * a superseded attempt is not saved and reports nothing.
      */
     fun completeProviderSignIn(
         provider: StreamingProvider,
-        resolveAccount: suspend () -> ProviderAccount,
+        resolveAccount: suspend (isCurrent: () -> Boolean) -> ProviderAccount,
         saveAccount: suspend (ProviderAccount) -> Boolean,
-    ): Job = viewModelScope.launch {
+    ): Job {
+        val attempt = Any()
+        signInAttempts[provider] = attempt
+        val isCurrent = { signInAttempts[provider] === attempt }
+        return viewModelScope.launch {
+            finishSignIn(provider, isCurrent, resolveAccount, saveAccount)
+        }
+    }
+
+    private suspend fun finishSignIn(
+        provider: StreamingProvider,
+        isCurrent: () -> Boolean,
+        resolveAccount: suspend (isCurrent: () -> Boolean) -> ProviderAccount,
+        saveAccount: suspend (ProviderAccount) -> Boolean,
+    ) {
         val account = try {
-            resolveAccount()
+            resolveAccount(isCurrent)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            destinationNotices.trySend(e.message ?: "${provider.displayName} authentication failed")
-            return@launch
+            if (isCurrent()) destinationNotices.trySend(e.message ?: "${provider.displayName} authentication failed")
+            return
         }
-        if (!saveAccount(account)) {
+        // Checked under the lock that starts a disconnect, so none can begin before the save.
+        val saved = providerPreferenceLock.withLock {
+            if (!isCurrent()) return
+            saveAccount(account)
+        }
+        if (!saved) {
             destinationNotices.trySend("Secure account storage is unavailable")
-            return@launch
+            // A failed save can drop the earlier account; its row goes with it.
+            dropDestinationsWithoutAccount()
+            return
         }
         val message = when {
             addProviderDestination(provider, account.signInId) -> "Connected to ${provider.displayName}"
             // A sign-in replaced by a newer one says nothing; the newer one reports its own result.
-            storedSignIn(provider) != null -> return@launch
+            storedSignIn(provider) != null -> return
             else -> "${provider.displayName} was disconnected while connecting. Connect again."
         }
         destinationNotices.trySend(message)
+    }
+
+    /**
+     * Removes the destination of each provider whose account is no longer stored, such as one
+     * that storage dropped after a failed write. A session keeps its list, so this does nothing
+     * until configuration unlocks; call it again then. The saved switch is kept, because the
+     * record may still be on disk.
+     */
+    suspend fun dropDestinationsWithoutAccount() = providerPreferenceLock.withLock {
+        if (!destinationsRestored || _streamState.value.locksConfiguration) return@withLock
+        for (provider in StreamingProvider.entries) {
+            if (provider in disconnectingProviders || storedSignIn(provider) != null) continue
+            if (destinationRepository.destinations.value.none { providerOf(it.type) == provider }) continue
+            shownSignIns -= provider
+            destinationRepository.removeProviderDestination(provider)
+            log(Subsystems.STREAMER, LogLevel.WARNING, "Removed the ${provider.displayName} destination; its account is gone")
+        }
+    }
+
+    /**
+     * Returns [account] for the [provider] destination of this preparation only while it is the
+     * sign-in that destination showed when Go Live began, so a sign-in accepted while preparing
+     * never supplies credentials before its destination is shown. Throws with a message for the
+     * user otherwise.
+     */
+    fun accountForPreparation(provider: StreamingProvider, account: ProviderAccount?): ProviderAccount {
+        if (account == null) error("Reconnect ${provider.displayName} before going live")
+        if (account.signInId != preparedSignIns[provider]) error(reconnectedWhilePreparingMessage(provider))
+        return account
     }
 
     /** Reports a sign-in that failed before it produced an account. */
@@ -381,6 +450,8 @@ class StreamViewModel(
         forgetAccount: suspend () -> Boolean,
     ): Job = viewModelScope.launch {
         removeProviderDestination(provider, signInId, revoke, forgetAccount)
+        // A removal that could not be committed can still drop the account from memory.
+        dropDestinationsWithoutAccount()
     }
 
     /**
@@ -409,6 +480,8 @@ class StreamViewModel(
                 provider in disconnectingProviders -> false
                 else -> {
                     disconnectingProviders += provider
+                    // A sign-in still finishing from before the disconnect must not save.
+                    signInAttempts.remove(provider)
                     true
                 }
             }
@@ -425,7 +498,7 @@ class StreamViewModel(
                 val stored = storedSignIn(provider)
                 if (stored != null && (stored != signInId || !forgetAccount())) {
                     destinationNotices.trySend(
-                        if (storedSignIn(provider) == signInId) {
+                        if (storedSignIn(provider).let { it == null || it == signInId }) {
                             "Could not remove the ${provider.displayName} account. Try again."
                         } else {
                             "${provider.displayName} was connected again during disconnection. The new connection was kept."
@@ -588,6 +661,10 @@ class StreamViewModel(
         _statusMessage.value = "Preparing stream…"
         _destinationStatuses.value = emptyMap()
         stopRequested = false
+        preparedSignIns = destinationRepository.getEnabledDestinations()
+            .mapNotNull { destination -> providerOf(destination.type) }
+            .mapNotNull { provider -> shownSignIns[provider]?.let { provider to it } }
+            .toMap()
         return true
     }
 
@@ -877,3 +954,7 @@ class StreamViewModel(
         val LOGGER: Logger = Logger.getLogger(StreamViewModel::class.java.name)
     }
 }
+
+/** Shown when the sign-in a preparation started with was replaced before it went live. */
+internal fun reconnectedWhilePreparingMessage(provider: StreamingProvider): String =
+    "${provider.displayName} was reconnected while preparing. Go Live again."

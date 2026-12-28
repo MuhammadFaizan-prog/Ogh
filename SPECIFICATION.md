@@ -174,12 +174,22 @@ its own random identifier, kept with the encrypted account record and unchanged
 by filling in channel details or refreshing tokens. Each account record change
 is written in one commit and used only once it is on disk; after a failed
 commit the previous record is written back, and if that also fails the record
-is removed, so a failed change can never reach disk with a later write. Sign-in
+is removed, so a failed change can never reach disk with a later write. A
+removal is reported as done only once it is on disk; when no commit succeeds
+the old record may remain, so disconnection fails and keeps the saved switch.
+When storage drops an account, its destination is removed once configuration
+unlocks, keeping its saved switch. Sign-in
 completion (token exchange result, YouTube channel lookup, Twitch approval
 wait) and disconnection run in the view model, so they finish and report their
-result when the activity is recreated meanwhile. A YouTube sign-in is
+result when the activity is recreated meanwhile. Only the latest sign-in
+attempt of a provider completes: a newer sign-in or a disconnect supersedes an
+earlier pending attempt, which then neither saves its account nor revokes it
+after a failed lookup. A YouTube sign-in is
 stored only after its channel lookup succeeds, so a failed lookup leaves any
-earlier account untouched. A token refresh is saved only while the sign-in that
+earlier account untouched. Go Live uses only the sign-in each enabled provider
+destination showed when preparation began; a sign-in that replaced it, or a
+refresh superseded by one, fails the whole preparation, manual destinations
+included, and asks to Go Live again. A token refresh is saved only while the sign-in that
 requested it is still stored, and disconnection removes an account only while
 its sign-in is still stored. A saved switch records the
 sign-in it was set for and applies only to that sign-in, so a new sign-in

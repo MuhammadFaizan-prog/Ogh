@@ -48,6 +48,7 @@ import com.ogh.app.oauth.GoogleTokenRevoker
 import com.ogh.app.data.SecureDestinationStorage
 import com.ogh.app.data.SettingsRepository
 import com.ogh.app.viewmodel.StreamViewModel
+import com.ogh.app.viewmodel.reconnectedWhilePreparingMessage
 import com.ogh.app.ui.StreamPreview
 import com.ogh.shared.ui.AboutScreen
 import com.ogh.shared.ui.AboutUiState
@@ -299,11 +300,11 @@ class MainActivity : ComponentActivity() {
             onSuccess = { account ->
                 vm.completeProviderSignIn(
                     provider,
-                    resolveAccount = {
+                    resolveAccount = { isCurrent ->
                         // YouTube is stored only once its channel is known, so a failed lookup
                         // leaves any earlier account, its destination and its switch untouched.
                         if (provider == StreamingProvider.YOUTUBE) {
-                            withYouTubeChannel(account, channels, revoker)
+                            withYouTubeChannel(account, channels, revoker, isCurrent)
                         } else {
                             account
                         }
@@ -351,6 +352,12 @@ class MainActivity : ComponentActivity() {
                     viewModel.destinationMessages.collect { message ->
                         Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
                     }
+                }
+                // An account that storage dropped loses its row once configuration unlocks.
+                launch {
+                    combine(tokenManager.accounts, viewModel.streamState) { _, state ->
+                        state.locksConfiguration
+                    }.collect { locked -> if (!locked) viewModel.dropDestinationsWithoutAccount() }
                 }
                 combine(
                     viewModel.streamState,
@@ -834,7 +841,7 @@ class MainActivity : ComponentActivity() {
             val client = twitchAuthClient
             viewModel.completeProviderSignIn(
                 StreamingProvider.TWITCH,
-                resolveAccount = {
+                resolveAccount = { _ ->
                     withContext(Dispatchers.IO) { client.awaitAccount(clientId, authorization) }
                 },
                 saveAccount = tokenManager::saveNewSignIn,
@@ -879,8 +886,11 @@ class MainActivity : ComponentActivity() {
                 .mapTo(mutableSetOf()) { it.type }
             buildMap {
                 if (DestinationType.TWITCH_OAUTH in enabledTypes) {
-                    var account = tokenManager.getAccount(StreamingProvider.TWITCH)
-                        ?: error("Reconnect Twitch before going live")
+                    // Only the sign-in shown when Go Live began may supply credentials.
+                    var account = viewModel.accountForPreparation(
+                        StreamingProvider.TWITCH,
+                        tokenManager.getAccount(StreamingProvider.TWITCH),
+                    )
                     val clientId = OAuthConfig.getClientId(StreamingProvider.TWITCH, this@MainActivity)
                         ?: error("Configure the Twitch client ID")
                     if (account.expiresAtMs <= System.currentTimeMillis() + TOKEN_EXPIRY_SKEW_MS) {
@@ -907,8 +917,10 @@ class MainActivity : ComponentActivity() {
         }
 
     private suspend fun getValidYouTubeAccessToken(): String {
-        val account = tokenManager.getAccount(StreamingProvider.YOUTUBE)
-            ?: error("Reconnect YouTube before going live")
+        val account = viewModel.accountForPreparation(
+            StreamingProvider.YOUTUBE,
+            tokenManager.getAccount(StreamingProvider.YOUTUBE),
+        )
         if (account.expiresAtMs > System.currentTimeMillis() + TOKEN_EXPIRY_SKEW_MS) {
             return account.accessToken
         }
@@ -926,11 +938,15 @@ class MainActivity : ComponentActivity() {
         return refreshed.accessToken
     }
 
+    /**
+     * A refresh that a newer sign-in superseded fails the whole preparation, manual destinations
+     * included, so the user confirms the new account before anything goes live.
+     */
     private fun refreshNotSavedMessage(account: ProviderAccount): String =
         if (account.isSameSignIn(tokenManager.getAccount(account.provider))) {
             "Secure token storage is unavailable"
         } else {
-            "${account.provider.displayName} was connected again while preparing. Go Live again."
+            reconnectedWhilePreparingMessage(account.provider)
         }
 
     private fun continueStreamingPermissionFlow() {
@@ -1156,13 +1172,15 @@ internal fun nextCameraSource(
 }
 
 /**
- * Adds the channel of a new YouTube sign-in. When the lookup fails, the sign-in is revoked and
- * the failure is thrown with a message for the user.
+ * Adds the channel of a new YouTube sign-in. When the lookup fails, the sign-in is revoked while
+ * it is still the current attempt ([isCurrent]) and the failure is thrown with a message for the
+ * user.
  */
 private suspend fun withYouTubeChannel(
     account: ProviderAccount,
     channels: YouTubeApiClient,
     revoker: GoogleTokenRevoker,
+    isCurrent: () -> Boolean,
 ): ProviderAccount = withContext(Dispatchers.IO) {
     try {
         val channel = channels.getCurrentChannel(account.accessToken)
@@ -1170,7 +1188,7 @@ private suspend fun withYouTubeChannel(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        runCatching { revoker.revoke(account.refreshToken ?: account.accessToken) }
+        if (isCurrent()) runCatching { revoker.revoke(account.refreshToken ?: account.accessToken) }
         throw IOException(e.message ?: "Could not load the YouTube channel", e)
     }
 }
