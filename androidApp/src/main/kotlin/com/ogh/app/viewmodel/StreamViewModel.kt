@@ -41,6 +41,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -75,13 +76,16 @@ class StreamViewModel(
     private val connectionsAfterSession = mutableMapOf<StreamingProvider, String>()
     private var connectionsAfterSessionJob: Job? = null
     /**
-     * The current sign-in attempt of each provider. A newer sign-in or a disconnect replaces it,
-     * so an earlier attempt that finishes later neither saves nor cleans up.
+     * The current sign-in attempt of each provider, started when Connect is pressed. A newer
+     * Connect or a disconnect replaces it, so an earlier attempt that finishes later neither
+     * saves nor cleans up.
      */
-    private val signInAttempts = ConcurrentHashMap<StreamingProvider, Any>()
+    private val signInAttempts = ConcurrentHashMap<StreamingProvider, String>()
     /** The sign-in of each enabled provider destination when Go Live began preparing. */
     @Volatile
     private var preparedSignIns: Map<StreamingProvider, String> = emptyMap()
+    /** The sign-in that produced each provider endpoint of this preparation. */
+    private var providerEndpointSignIns: Map<StreamingProvider, String> = emptyMap()
     private val destinationNotices = Channel<String>(Channel.BUFFERED)
     val destinationMessages = destinationNotices.receiveAsFlow()
 
@@ -354,22 +358,32 @@ class StreamViewModel(
      * Twitch approval, and throws with a message for the user when it fails. [saveAccount]
      * stores it; a new Activity reads the stored account from the process-wide store.
      *
-     * Each call is the current attempt of [provider] until a newer sign-in or a disconnect starts.
-     * [resolveAccount] receives a check of that, to run its failure cleanup only while current;
-     * a superseded attempt is not saved and reports nothing.
+     * [attemptId] comes from [beginProviderSignIn] when Connect was pressed, and stays current
+     * until a newer Connect or a disconnect of [provider]. [resolveAccount] receives a check of
+     * that, to run its failure cleanup only while current; a superseded attempt is not saved and
+     * reports nothing.
      */
     fun completeProviderSignIn(
         provider: StreamingProvider,
+        attemptId: String,
         resolveAccount: suspend (isCurrent: () -> Boolean) -> ProviderAccount,
         saveAccount: suspend (ProviderAccount) -> Boolean,
     ): Job {
-        val attempt = Any()
-        signInAttempts[provider] = attempt
-        val isCurrent = { signInAttempts[provider] === attempt }
+        // An attempt started before process death is unknown here; it is current unless a newer
+        // Connect or a disconnect started since.
+        signInAttempts.putIfAbsent(provider, attemptId)
+        val isCurrent = { signInAttempts[provider] == attemptId }
         return viewModelScope.launch {
             finishSignIn(provider, isCurrent, resolveAccount, saveAccount)
         }
     }
+
+    /**
+     * Starts a sign-in attempt of [provider] when Connect is pressed, superseding any earlier one,
+     * and returns its ID for [completeProviderSignIn].
+     */
+    fun beginProviderSignIn(provider: StreamingProvider): String =
+        UUID.randomUUID().toString().also { signInAttempts[provider] = it }
 
     private suspend fun finishSignIn(
         provider: StreamingProvider,
@@ -434,9 +448,9 @@ class StreamViewModel(
         return account
     }
 
-    /** Reports a sign-in that failed before it produced an account. */
-    fun reportSignInFailure(message: String) {
-        destinationNotices.trySend(message)
+    /** Reports a sign-in attempt that failed before it produced an account, unless superseded. */
+    fun reportSignInFailure(provider: StreamingProvider, attemptId: String, message: String) {
+        if (signInAttempts[provider].let { it == null || it == attemptId }) destinationNotices.trySend(message)
     }
 
     /**
@@ -480,8 +494,9 @@ class StreamViewModel(
                 provider in disconnectingProviders -> false
                 else -> {
                     disconnectingProviders += provider
-                    // A sign-in still finishing from before the disconnect must not save.
-                    signInAttempts.remove(provider)
+                    // A sign-in started before the disconnect must not save, even one restored
+                    // after process death, so its attempt is replaced rather than forgotten.
+                    signInAttempts[provider] = "disconnected:${UUID.randomUUID()}"
                     true
                 }
             }
@@ -496,14 +511,16 @@ class StreamViewModel(
             }
             return providerPreferenceLock.withLock {
                 val stored = storedSignIn(provider)
-                if (stored != null && (stored != signInId || !forgetAccount())) {
+                if (stored != null && stored != signInId) {
                     destinationNotices.trySend(
-                        if (storedSignIn(provider).let { it == null || it == signInId }) {
-                            "Could not remove the ${provider.displayName} account. Try again."
-                        } else {
-                            "${provider.displayName} was connected again during disconnection. The new connection was kept."
-                        },
+                        "${provider.displayName} was connected again during disconnection. The new connection was kept.",
                     )
+                    return@withLock false
+                }
+                // Removal of this sign-in is confirmed before its switch is cleared, also when its
+                // account already left memory, since its record may still be on disk.
+                if (!forgetAccount()) {
+                    destinationNotices.trySend("Could not remove the ${provider.displayName} account. Try again.")
                     return@withLock false
                 }
                 connectionsAfterSession -= provider
@@ -675,12 +692,30 @@ class StreamViewModel(
         _isSourceSwitching.value = false
         _destinationStatuses.value = emptyMap()
         providerEndpoints = emptyMap()
+        providerEndpointSignIns = emptyMap()
     }
 
-    /** Supplies short-lived provider ingest endpoints resolved immediately before capture. */
-    fun setProviderEndpoints(endpoints: Map<DestinationType, String>) {
+    /**
+     * Supplies short-lived provider ingest endpoints resolved immediately before capture, with
+     * the sign-in that produced the endpoint of each provider.
+     */
+    fun setProviderEndpoints(
+        endpoints: Map<DestinationType, String>,
+        signIns: Map<StreamingProvider, String>,
+    ) {
         providerEndpoints = endpoints
+        providerEndpointSignIns = signIns
     }
+
+    /**
+     * The message for the first provider of this preparation whose endpoint came from, or whose
+     * stored account now is, another sign-in than the one shown when Go Live began; null when
+     * every provider still matches.
+     */
+    private fun replacedPreparedSignIn(): String? =
+        preparedSignIns.entries.firstOrNull { (provider, signInId) ->
+            providerEndpointSignIns[provider] != signInId || storedSignIn(provider) != signInId
+        }?.let { (provider, _) -> reconnectedWhilePreparingMessage(provider) }
 
     /**
      * Called after the user grants screen capture permission.
@@ -692,6 +727,13 @@ class StreamViewModel(
     fun startPreparedStream(resultCode: Int? = null, data: Intent? = null) {
         if (_streamState.value != StreamState.PREPARING) {
             log(Subsystems.STREAMER, LogLevel.WARNING, "Ignored stream start without a Go Live request")
+            return
+        }
+        // Endpoints reach capture only while the sign-ins that produced them are still the ones
+        // this preparation showed; the session's destination list is left as it is.
+        replacedPreparedSignIn()?.let { message ->
+            preparationFailed(message)
+            ScreenCaptureService.instance?.abortPreparation()
             return
         }
         val service = ScreenCaptureService.instance ?: run {

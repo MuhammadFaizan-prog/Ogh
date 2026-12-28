@@ -145,6 +145,7 @@ class StreamViewModelTest {
                     DestinationType.YOUTUBE_OAUTH to "rtmps://youtube.example/live/fake",
                     DestinationType.TWITCH_OAUTH to "rtmps://twitch.example/live/fake",
                 ),
+                accounts.signIns.toMap(),
             )
             assertEquals(
                 listOf("rtmps://example.com/live/fake-key", "rtmps://twitch.example/live/fake"),
@@ -722,6 +723,7 @@ class StreamViewModelTest {
         vm.withAccounts(accounts).addProviderDestination(StreamingProvider.TWITCH, accounts.signIn(StreamingProvider.TWITCH))
         vm.setProviderEndpoints(
             mapOf(DestinationType.TWITCH_OAUTH to "rtmp://live.twitch.tv/app/user-key"),
+            accounts.signIns.toMap(),
         )
 
         assertEquals(
@@ -742,6 +744,7 @@ class StreamViewModelTest {
         vm.toggleDestination(twitch.id)
         vm.setProviderEndpoints(
             mapOf(DestinationType.TWITCH_OAUTH to "rtmp://live.twitch.tv/app/user-key"),
+            accounts.signIns.toMap(),
         )
 
         assertTrue(vm.enabledStreamEndpoints().isEmpty())
@@ -1049,6 +1052,7 @@ class StreamViewModelTest {
             activityScope.launch {
                 vm.completeProviderSignIn(
                     StreamingProvider.TWITCH,
+                    attemptId = vm.beginProviderSignIn(StreamingProvider.TWITCH),
                     resolveAccount = { approval.await() },
                     saveAccount = { account -> accounts.signIns[account.provider] = account.signInId; true },
                 )
@@ -1081,6 +1085,7 @@ class StreamViewModelTest {
             activityScope.launch {
                 vm.completeProviderSignIn(
                     StreamingProvider.YOUTUBE,
+                    attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                     resolveAccount = { lookup.await() },
                     saveAccount = { error("A failed lookup stores nothing") },
                 )
@@ -1096,6 +1101,7 @@ class StreamViewModelTest {
 
             vm.completeProviderSignIn(
                 StreamingProvider.YOUTUBE,
+                attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                 resolveAccount = { ProviderAccount(StreamingProvider.YOUTUBE, "access", "refresh", 1L) },
                 saveAccount = { false },
             )
@@ -1163,11 +1169,21 @@ class StreamViewModelTest {
                 true
             }
             val lookupA = CompletableDeferred<ProviderAccount>()
-            vm.completeProviderSignIn(StreamingProvider.YOUTUBE, resolveAccount = { lookupA.await() }, saveAccount = save)
+            vm.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
+                resolveAccount = { lookupA.await() },
+                saveAccount = save,
+            )
             runCurrent()
 
             val accountB = ProviderAccount(StreamingProvider.YOUTUBE, "access-b", "refresh-b", 1L, "B")
-            vm.completeProviderSignIn(StreamingProvider.YOUTUBE, resolveAccount = { accountB }, saveAccount = save)
+            vm.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
+                resolveAccount = { accountB },
+                saveAccount = save,
+            )
             advanceUntilIdle()
             val row = vm.destinationRepository.destinations.value.single()
             vm.toggleDestination(row.id)
@@ -1204,6 +1220,7 @@ class StreamViewModelTest {
             val lookup = CompletableDeferred<ProviderAccount>()
             vm.completeProviderSignIn(
                 StreamingProvider.YOUTUBE,
+                attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                 resolveAccount = { lookup.await() },
                 saveAccount = { error("A superseded attempt saves nothing") },
             )
@@ -1226,6 +1243,7 @@ class StreamViewModelTest {
             var earlierWasCurrent: Boolean? = null
             vm.completeProviderSignIn(
                 StreamingProvider.YOUTUBE,
+                attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                 resolveAccount = { isCurrent ->
                     failing.await()
                     earlierWasCurrent = isCurrent()
@@ -1238,6 +1256,7 @@ class StreamViewModelTest {
             var newerWasCurrent: Boolean? = null
             vm.completeProviderSignIn(
                 StreamingProvider.YOUTUBE,
+                attemptId = vm.beginProviderSignIn(StreamingProvider.YOUTUBE),
                 resolveAccount = { isCurrent ->
                     newer.await()
                     newerWasCurrent = isCurrent()
@@ -1345,6 +1364,162 @@ class StreamViewModelTest {
         } finally {
             Dispatchers.resetMain()
         }
+    }
+
+    /**
+     * Review thread on MainActivity (77417cb): a sign-in replaced after endpoint resolution must
+     * not go live. Capture is handed endpoints only with the sign-ins that produced them, and
+     * those must still be the prepared, stored sign-ins; the session list stays as it is.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun goLive_failsWhenAPreparedSignInIsReplacedBeforeCapture() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val accounts = FakeAccounts()
+            val prepared = accounts.signIn(StreamingProvider.TWITCH)
+            val vm = StreamViewModel(providerSettings = FakeProviderSettings()).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            assertTrue(vm.beginPreparing())
+            val sessionList = vm.destinationRepository.destinations.value
+            vm.setProviderEndpoints(
+                mapOf(DestinationType.TWITCH_OAUTH to "rtmps://twitch.example/live/a"),
+                mapOf(StreamingProvider.TWITCH to prepared),
+            )
+            // A pending approval stores a replacement while the stream key request was in flight.
+            val replacement = accounts.signIn(StreamingProvider.TWITCH)
+            assertTrue(vm.addProviderDestination(StreamingProvider.TWITCH, replacement))
+
+            vm.startPreparedStream()
+
+            assertEquals(StreamState.ERROR, vm.streamState.value)
+            assertEquals("Twitch was reconnected while preparing. Go Live again.", vm.statusMessage.value)
+            assertEquals(sessionList, vm.destinationRepository.destinations.value)
+
+            // The replacement is shown once the session ends and is the sign-in Go Live prepares
+            // next; endpoints produced by the earlier sign-in are refused the same way.
+            runCurrent()
+            assertTrue(vm.beginPreparing())
+            vm.setProviderEndpoints(
+                mapOf(DestinationType.TWITCH_OAUTH to "rtmps://twitch.example/live/a"),
+                mapOf(StreamingProvider.TWITCH to prepared),
+            )
+            vm.startPreparedStream()
+            assertEquals("Twitch was reconnected while preparing. Go Live again.", vm.statusMessage.value)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /**
+     * Review architecture finding (77417cb): when the account vanished during revocation without
+     * a confirmed removal of that sign-in, disconnection fails and keeps its saved switch.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerDisconnect_keepsSwitchUnlessRemovalOfThatSignInIsConfirmed() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val accounts = FakeAccounts()
+            val signIn = accounts.signIn(StreamingProvider.YOUTUBE)
+            store.setEnabled(StreamingProvider.YOUTUBE, signIn, false)
+            val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+
+            assertFalse(
+                vm.removeProviderDestination(
+                    StreamingProvider.YOUTUBE,
+                    signIn,
+                    // A failed replacement save drops the account from memory during revocation.
+                    revoke = { accounts.remove(StreamingProvider.YOUTUBE) },
+                    forgetAccount = { false },
+                ),
+            )
+            assertEquals(ProviderChoice(signIn, false), store.saved[StreamingProvider.YOUTUBE])
+
+            // Once removal of that sign-in is confirmed, a retry finishes the disconnect.
+            assertTrue(vm.removeProviderDestination(StreamingProvider.YOUTUBE, signIn, forgetAccount = { true }))
+            assertNull(store.saved[StreamingProvider.YOUTUBE])
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /**
+     * Review thread and architecture finding (77417cb): attempts are ordered by when Connect was
+     * pressed, not by when authorization hands them over, and a disconnect retires any attempt
+     * started before it. An attempt restored after process death is adopted if nothing newer started.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSignIn_attemptsAreOrderedByConnectNotByHandover() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val accounts = FakeAccounts()
+            val stored = accounts.signIn(StreamingProvider.YOUTUBE)
+            val vm = StreamViewModel(providerSettings = FakeProviderSettings()).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            val saved = mutableListOf<ProviderAccount>()
+            val save: suspend (ProviderAccount) -> Boolean = { account ->
+                saved += account
+                accounts.signIns[account.provider] = account.signInId
+                true
+            }
+
+            val first = vm.beginProviderSignIn(StreamingProvider.TWITCH)
+            val second = vm.beginProviderSignIn(StreamingProvider.TWITCH)
+            val accountB = ProviderAccount(StreamingProvider.TWITCH, "access-b", "refresh-b", 1L)
+            vm.completeProviderSignIn(StreamingProvider.TWITCH, second, resolveAccount = { accountB }, saveAccount = save)
+            advanceUntilIdle()
+            val accountA = ProviderAccount(StreamingProvider.TWITCH, "access-a", "refresh-a", 1L)
+            vm.completeProviderSignIn(StreamingProvider.TWITCH, first, resolveAccount = { accountA }, saveAccount = save)
+            advanceUntilIdle()
+            assertEquals(listOf(accountB), saved)
+            assertEquals(accountB.signInId, accounts.signIns[StreamingProvider.TWITCH])
+
+            val pending = vm.beginProviderSignIn(StreamingProvider.YOUTUBE)
+            assertTrue(
+                vm.removeProviderDestination(
+                    StreamingProvider.YOUTUBE,
+                    stored,
+                    forgetAccount = { accounts.remove(StreamingProvider.YOUTUBE) },
+                ),
+            )
+            vm.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                pending,
+                resolveAccount = { ProviderAccount(StreamingProvider.YOUTUBE, "access", "refresh", 1L) },
+                saveAccount = save,
+            )
+            advanceUntilIdle()
+            assertNull(accounts.signIns[StreamingProvider.YOUTUBE])
+
+            val restarted = StreamViewModel(providerSettings = FakeProviderSettings()).withAccounts(accounts)
+            restarted.restoreDestinations(emptyList())
+            val accountC = ProviderAccount(StreamingProvider.YOUTUBE, "access-c", "refresh-c", 1L)
+            restarted.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                "attempt-from-saved-state",
+                resolveAccount = { accountC },
+                saveAccount = save,
+            )
+            advanceUntilIdle()
+            assertEquals(accountC.signInId, accounts.signIns[StreamingProvider.YOUTUBE])
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** Review comment outside the diff (77417cb): an interrupted preparation says so. */
+    @Test
+    fun preparationFailureMessage_reportsInterruptionAndKeepsOtherMessages() {
+        assertEquals(
+            "Stream preparation was interrupted. Go Live again.",
+            preparationFailureMessage(kotlinx.coroutines.CancellationException("Job was cancelled")),
+        )
+        assertEquals("Reconnect Twitch before going live", preparationFailureMessage(IllegalStateException("Reconnect Twitch before going live")))
+        assertEquals("Could not prepare connected accounts", preparationFailureMessage(IllegalStateException()))
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

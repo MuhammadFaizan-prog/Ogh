@@ -33,6 +33,7 @@ fun AccountsScreen(
     onConnect: (StreamingProvider) -> Unit,
     onDisconnect: (StreamingProvider) -> Unit,
     onBack: () -> Unit,
+    pendingRemovals: Set<StreamingProvider> = emptySet(),
 ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -83,6 +84,7 @@ fun AccountsScreen(
                 ProviderCard(
                     provider = provider,
                     account = account,
+                    removalPending = account == null && provider in pendingRemovals,
                     onConnect = { onConnect(provider) },
                     onDisconnect = { onDisconnect(provider) },
                 )
@@ -97,6 +99,7 @@ fun AccountsScreen(
 private fun ProviderCard(
     provider: StreamingProvider,
     account: ProviderAccount?,
+    removalPending: Boolean,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
@@ -141,6 +144,13 @@ private fun ProviderCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = OghColors.OnSurfaceMuted,
                     )
+                } else if (removalPending) {
+                    // Its removal is not confirmed yet, so it can be disconnected again.
+                    Text(
+                        text = "Removal not finished",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OghColors.OnSurfaceMuted,
+                    )
                 } else if (!isConnected) {
                     Text(
                         text = "Not connected",
@@ -151,7 +161,7 @@ private fun ProviderCard(
             }
 
             // Connect / Disconnect button
-            if (isConnected) {
+            if (isConnected || removalPending) {
                 OutlinedButton(
                     onClick = onDisconnect,
                     modifier = Modifier.semantics {

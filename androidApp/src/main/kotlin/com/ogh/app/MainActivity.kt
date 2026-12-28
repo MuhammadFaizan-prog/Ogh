@@ -133,6 +133,8 @@ class MainActivity : ComponentActivity() {
     private val youTubeApiClient = YouTubeApiClient()
     private val googleTokenRevoker = GoogleTokenRevoker()
     private var pendingOAuthProvider by mutableStateOf<StreamingProvider?>(null)
+    /** The sign-in attempt started when Connect was pressed for [pendingOAuthProvider]. */
+    private var pendingOAuthAttempt: String? = null
     private val mediaProjectionManager by lazy {
         getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     }
@@ -281,7 +283,9 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val provider = pendingOAuthProvider ?: return@registerForActivityResult
+        val attempt = pendingOAuthAttempt ?: viewModel.beginProviderSignIn(provider)
         pendingOAuthProvider = null
+        pendingOAuthAttempt = null
 
         val data = result.data
         if (data == null) {
@@ -300,6 +304,7 @@ class MainActivity : ComponentActivity() {
             onSuccess = { account ->
                 vm.completeProviderSignIn(
                     provider,
+                    attempt,
                     resolveAccount = { isCurrent ->
                         // YouTube is stored only once its channel is known, so a failed lookup
                         // leaves any earlier account, its destination and its switch untouched.
@@ -312,7 +317,7 @@ class MainActivity : ComponentActivity() {
                     saveAccount = tokens::saveNewSignIn,
                 )
             },
-            onError = { error -> vm.reportSignInFailure("Auth failed: $error") },
+            onError = { error -> vm.reportSignInFailure(provider, attempt, "Auth failed: $error") },
         )
     }
 
@@ -388,6 +393,7 @@ class MainActivity : ComponentActivity() {
             val audioSettings by viewModel.audioSettings.collectAsStateWithLifecycle()
             val streamMetadata by viewModel.streamMetadata.collectAsStateWithLifecycle()
             val connectedAccounts by tokenManager.accounts.collectAsStateWithLifecycle()
+            val pendingRemovals by tokenManager.pendingRemovals.collectAsStateWithLifecycle()
 
             LaunchedEffect(destinations.isEmpty(), streamState) {
                 when {
@@ -525,6 +531,7 @@ class MainActivity : ComponentActivity() {
                             )
                             Screen.ACCOUNTS -> AccountsScreen(
                                 connectedAccounts = connectedAccounts,
+                                pendingRemovals = pendingRemovals.keys,
                                 onConnect = { provider -> connectProvider(provider) },
                                 onDisconnect = ::disconnectProvider,
                                 onBack = { navigateBack() },
@@ -583,6 +590,7 @@ class MainActivity : ComponentActivity() {
         outState.putString(STATE_PENDING_CAMERA_SOURCE, pendingCameraSource?.name)
         outState.putBoolean(STATE_PENDING_LIVE_SCREEN_SWITCH, pendingLiveScreenSwitch)
         outState.putString(STATE_PENDING_OAUTH_PROVIDER, pendingOAuthProvider?.name)
+        outState.putString(STATE_PENDING_OAUTH_ATTEMPT, pendingOAuthAttempt)
         pendingLiveAudioSettings?.let { settings ->
             outState.putBooleanArray(
                 STATE_PENDING_LIVE_AUDIO,
@@ -598,6 +606,7 @@ class MainActivity : ComponentActivity() {
         // A sign-in result delivered to a recreated Activity still needs its provider.
         pendingOAuthProvider = state.getString(STATE_PENDING_OAUTH_PROVIDER)
             ?.let { name -> StreamingProvider.entries.firstOrNull { it.name == name } }
+        pendingOAuthAttempt = state.getString(STATE_PENDING_OAUTH_ATTEMPT)
         pendingLiveAudioSettings = state.getBooleanArray(STATE_PENDING_LIVE_AUDIO)
             ?.takeIf { it.size == 2 }
             ?.let { (microphone, systemAudio) ->
@@ -801,6 +810,8 @@ class MainActivity : ComponentActivity() {
             ).show()
             return
         }
+        // The attempt is ordered by this press, so a later Connect or Disconnect supersedes it.
+        pendingOAuthAttempt = viewModel.beginProviderSignIn(provider)
         pendingOAuthProvider = provider
         oauthLauncher.launch(intent)
     }
@@ -815,6 +826,8 @@ class MainActivity : ComponentActivity() {
             ).show()
             return
         }
+        // The attempt is ordered by this press, not by when its device code or approval returns.
+        val attempt = viewModel.beginProviderSignIn(StreamingProvider.TWITCH)
 
         lifecycleScope.launch {
             val authorization = try {
@@ -841,6 +854,7 @@ class MainActivity : ComponentActivity() {
             val client = twitchAuthClient
             viewModel.completeProviderSignIn(
                 StreamingProvider.TWITCH,
+                attempt,
                 resolveAccount = { _ ->
                     withContext(Dispatchers.IO) { client.awaitAccount(clientId, authorization) }
                 },
@@ -850,16 +864,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun disconnectProvider(provider: StreamingProvider) {
-        val account = tokenManager.getAccount(provider) ?: return
+        val account = tokenManager.getAccount(provider)
+        // A removal that could not be confirmed on disk is retried; its access was revoked already.
+        val signInId = account?.signInId ?: tokenManager.pendingRemoval(provider) ?: return
         val tokens = tokenManager
         val twitchClientId = OAuthConfig.getClientId(StreamingProvider.TWITCH, this)
         val googleRevoker = googleTokenRevoker
         val twitchClient = twitchAuthClient
         viewModel.disconnectProvider(
             provider,
-            account.signInId,
-            revoke = { revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient) },
-            forgetAccount = { tokens.removeIfSameSignIn(provider, account.signInId) },
+            signInId,
+            revoke = { account == null || revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient) },
+            forgetAccount = { tokens.removeIfSameSignIn(provider, signInId) },
         )
     }
 
@@ -880,11 +896,18 @@ class MainActivity : ComponentActivity() {
         continueStreamingPermissionFlow()
     }
 
-    private suspend fun resolveProviderEndpoints(): Map<DestinationType, String> =
+    /** Provider endpoints with the sign-in that produced the endpoint of each provider. */
+    private class ResolvedEndpoints(
+        val endpoints: Map<DestinationType, String>,
+        val signIns: Map<StreamingProvider, String>,
+    )
+
+    private suspend fun resolveProviderEndpoints(): ResolvedEndpoints =
         withContext(Dispatchers.IO) {
             val enabledTypes = viewModel.destinationRepository.getEnabledDestinations()
                 .mapTo(mutableSetOf()) { it.type }
-            buildMap {
+            val signIns = mutableMapOf<StreamingProvider, String>()
+            val endpoints = buildMap<DestinationType, String> {
                 if (DestinationType.TWITCH_OAUTH in enabledTypes) {
                     // Only the sign-in shown when Go Live began may supply credentials.
                     var account = viewModel.accountForPreparation(
@@ -904,25 +927,28 @@ class MainActivity : ComponentActivity() {
                         DestinationType.TWITCH_OAUTH,
                         twitchAuthClient.getStreamEndpoint(clientId, account),
                     )
+                    signIns[StreamingProvider.TWITCH] = account.signInId
                 }
                 if (DestinationType.YOUTUBE_OAUTH in enabledTypes) {
-                    val accessToken = getValidYouTubeAccessToken()
+                    val account = getValidYouTubeAccount()
                     val broadcast = youTubeApiClient.createAndBindBroadcast(
-                        accessToken,
+                        account.accessToken,
                         viewModel.streamMetadata.value,
                     )
                     put(DestinationType.YOUTUBE_OAUTH, broadcast.fullEndpoint)
+                    signIns[StreamingProvider.YOUTUBE] = account.signInId
                 }
             }
+            ResolvedEndpoints(endpoints, signIns)
         }
 
-    private suspend fun getValidYouTubeAccessToken(): String {
+    private suspend fun getValidYouTubeAccount(): ProviderAccount {
         val account = viewModel.accountForPreparation(
             StreamingProvider.YOUTUBE,
             tokenManager.getAccount(StreamingProvider.YOUTUBE),
         )
         if (account.expiresAtMs > System.currentTimeMillis() + TOKEN_EXPIRY_SKEW_MS) {
-            return account.accessToken
+            return account
         }
         val refreshed = suspendCoroutine { continuation ->
             oauthManager.refreshToken(
@@ -935,7 +961,7 @@ class MainActivity : ComponentActivity() {
         }
         // The token belongs to the sign-in that requested it; a newer sign-in keeps its own.
         if (!tokenManager.replaceIfSameSignIn(refreshed)) error(refreshNotSavedMessage(refreshed))
-        return refreshed.accessToken
+        return refreshed
     }
 
     /**
@@ -1027,12 +1053,12 @@ class MainActivity : ComponentActivity() {
     private fun resolveEndpointsAndStartService(resultCode: Int?, data: Intent?) {
         lifecycleScope.launch {
             runCatching { resolveProviderEndpoints() }
-                .onSuccess { endpoints ->
-                    viewModel.setProviderEndpoints(endpoints)
+                .onSuccess { resolved ->
+                    viewModel.setProviderEndpoints(resolved.endpoints, resolved.signIns)
                     startCaptureService(resultCode, data)
                 }
                 .onFailure { error ->
-                    val message = error.message ?: "Could not prepare connected accounts"
+                    val message = preparationFailureMessage(error)
                     viewModel.preparationFailed(message)
                     Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
                 }
@@ -1121,6 +1147,7 @@ class MainActivity : ComponentActivity() {
         const val STATE_PENDING_LIVE_SCREEN_SWITCH = "pending_live_screen_switch"
         const val STATE_PENDING_LIVE_AUDIO = "pending_live_audio"
         const val STATE_PENDING_OAUTH_PROVIDER = "pending_oauth_provider"
+        const val STATE_PENDING_OAUTH_ATTEMPT = "pending_oauth_attempt"
     }
 }
 
@@ -1192,6 +1219,14 @@ private suspend fun withYouTubeChannel(
         throw IOException(e.message ?: "Could not load the YouTube channel", e)
     }
 }
+
+/** The message shown when Go Live preparation fails with [error]. */
+internal fun preparationFailureMessage(error: Throwable): String =
+    if (error is CancellationException) {
+        "Stream preparation was interrupted. Go Live again."
+    } else {
+        error.message ?: "Could not prepare connected accounts"
+    }
 
 /** Returns false when the provider could not revoke the account. */
 private suspend fun revokeProviderAccess(

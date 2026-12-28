@@ -57,6 +57,15 @@ class TokenManager internal constructor(
     private val _accounts = MutableStateFlow<Map<StreamingProvider, ProviderAccount>>(emptyMap())
     val accounts: StateFlow<Map<StreamingProvider, ProviderAccount>> = _accounts.asStateFlow()
 
+    private val _pendingRemovals = MutableStateFlow<Map<StreamingProvider, String>>(emptyMap())
+
+    /**
+     * The sign-in of each provider whose account left [accounts] without its removal reaching
+     * disk, so its record may come back after a restart. It is not a usable account; disconnecting
+     * it again with [removeIfSameSignIn] retries and confirms the removal.
+     */
+    val pendingRemovals: StateFlow<Map<StreamingProvider, String>> = _pendingRemovals.asStateFlow()
+
     init {
         loadAll()
     }
@@ -74,9 +83,19 @@ class TokenManager internal constructor(
         updated.isSameSignIn(_accounts.value[updated.provider]) && writeAccount(store, updated)
     }
 
-    /** Removes the account of [provider] only while [signInId] is the stored sign-in. */
+    /**
+     * Removes the sign-in [signInId] of [provider] and returns true once no record of it can
+     * remain on disk. Returns false while another sign-in is stored, or when the removal could
+     * not be committed. A pending removal of [signInId] (see [pendingRemovals]) is retried.
+     */
     suspend fun removeIfSameSignIn(provider: StreamingProvider, signInId: String): Boolean = write { store ->
-        _accounts.value[provider]?.signInId == signInId && removeStoredAccount(store, provider)
+        val stored = _accounts.value[provider]
+        when {
+            stored != null -> stored.signInId == signInId && removeStoredAccount(store, provider)
+            _pendingRemovals.value[provider] == signInId -> commitRemoval(store, accountKeys(provider))
+            // Nothing of this sign-in is stored, and no uncertain removal could have left it.
+            else -> true
+        }
     }
 
     /** Removes the account of [provider], whatever sign-in it is. */
@@ -85,6 +104,8 @@ class TokenManager internal constructor(
     }
 
     fun getAccount(provider: StreamingProvider): ProviderAccount? = _accounts.value[provider]
+
+    fun pendingRemoval(provider: StreamingProvider): String? = _pendingRemovals.value[provider]
 
     private suspend fun write(change: (TokenStorage) -> Boolean): Boolean {
         val store = storage ?: return false
@@ -135,22 +156,36 @@ class TokenManager internal constructor(
         provider: StreamingProvider,
         values: Map<String, String?>,
     ): Commit {
-        if (store.writeAll(values)) return Commit.WRITTEN
+        if (commitValues(store, values)) return Commit.WRITTEN
         val published = _accounts.value[provider]
         val restore = published?.let(::recordOf) ?: accountKeys(provider).associateWith { null }
-        val restored = runCatching { store.writeAll(restore) }
+        val restored = runCatching { commitValues(store, restore) }
             .onFailure { log.error("Failed to restore the ${provider.displayName} account", it) }
             .getOrDefault(false)
         if (restored) return Commit.ROLLED_BACK
-        val dropped = runCatching { store.removeAll(accountKeys(provider)) }
+        val dropped = runCatching { commitRemoval(store, accountKeys(provider)) }
             .onFailure { log.error("Failed to remove the ${provider.displayName} account", it) }
             .getOrDefault(false)
         if (published != null) {
             _accounts.update { it - provider }
+            // Its record may still be on disk until a later commit confirms the removal.
+            if (!dropped) _pendingRemovals.update { it + (provider to published.signInId) }
             log.info("Account dropped after a failed write: ${provider.displayName}")
         }
         return if (dropped) Commit.DROPPED else Commit.UNCERTAIN
     }
+
+    /*
+     * Every successful commit writes the whole in-memory state, where a dropped record's removal
+     * was already applied (see commitRecord) or a newer record of its provider replaced it, so
+     * it confirms every pending removal.
+     */
+
+    private fun commitValues(store: TokenStorage, values: Map<String, String?>): Boolean =
+        store.writeAll(values).also { if (it) _pendingRemovals.value = emptyMap() }
+
+    private fun commitRemoval(store: TokenStorage, names: List<String>): Boolean =
+        store.removeAll(names).also { if (it) _pendingRemovals.value = emptyMap() }
 
     /** How [commitRecord] left a record. */
     private enum class Commit {

@@ -176,20 +176,27 @@ is written in one commit and used only once it is on disk; after a failed
 commit the previous record is written back, and if that also fails the record
 is removed, so a failed change can never reach disk with a later write. A
 removal is reported as done only once it is on disk; when no commit succeeds
-the old record may remain, so disconnection fails and keeps the saved switch.
+the old record may remain, so disconnection fails and keeps the saved switch,
+and Platforms keeps offering Disconnect for that sign-in until a retry, or any
+later successful commit, confirms the removal. An account that left memory
+during disconnection is treated the same way: its switch is cleared only once
+removal of that sign-in is confirmed.
 When storage drops an account, its destination is removed once configuration
 unlocks, keeping its saved switch. Sign-in
 completion (token exchange result, YouTube channel lookup, Twitch approval
 wait) and disconnection run in the view model, so they finish and report their
-result when the activity is recreated meanwhile. Only the latest sign-in
-attempt of a provider completes: a newer sign-in or a disconnect supersedes an
-earlier pending attempt, which then neither saves its account nor revokes it
-after a failed lookup. A YouTube sign-in is
+result when the activity is recreated meanwhile. A sign-in attempt starts
+when Connect is pressed, and only the latest attempt of a provider completes: a
+later Connect or a disconnect supersedes an earlier pending attempt, whatever
+order their authorizations return in, which then neither saves its account nor
+revokes it after a failed lookup. A pending YouTube attempt is kept across
+activity recreation and adopted after process death unless a newer one began. A YouTube sign-in is
 stored only after its channel lookup succeeds, so a failed lookup leaves any
 earlier account untouched. Go Live uses only the sign-in each enabled provider
-destination showed when preparation began; a sign-in that replaced it, or a
-refresh superseded by one, fails the whole preparation, manual destinations
-included, and asks to Go Live again. A token refresh is saved only while the sign-in that
+destination showed when preparation began, and checks again when capture is
+handed the endpoints that those sign-ins produced; a sign-in that replaced
+one, or a refresh superseded by one, fails the whole preparation, manual
+destinations included, and asks to Go Live again. A token refresh is saved only while the sign-in that
 requested it is still stored, and disconnection removes an account only while
 its sign-in is still stored. A saved switch records the
 sign-in it was set for and applies only to that sign-in, so a new sign-in

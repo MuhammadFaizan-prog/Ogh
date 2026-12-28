@@ -160,8 +160,36 @@ class TokenManagerTest {
 
         disk.commitsToFail = 3
         assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, account.signInId))
-
         assertEquals(account, tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
+
+        // Not a usable account, but still a pending removal that can be retried in this process.
+        assertNull(tokens.getAccount(StreamingProvider.YOUTUBE))
+        assertEquals(account.signInId, tokens.pendingRemoval(StreamingProvider.YOUTUBE))
+        assertTrue(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, account.signInId))
+        assertNull(tokens.pendingRemoval(StreamingProvider.YOUTUBE))
+        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
+    }
+
+    /**
+     * Review architecture finding (77417cb): a replacement whose save and recovery fail drops the
+     * earlier account from memory; its removal stays pending until confirmed on disk.
+     */
+    @Test
+    fun failedReplacement_leavesTheEarlierSignInPendingRemoval() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val earlier = ProviderAccount(StreamingProvider.YOUTUBE, "a1", "r1", 1L)
+        assertTrue(tokens.saveNewSignIn(earlier))
+
+        disk.commitsToFail = 3
+        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.YOUTUBE, "a2", "r2", 1L)))
+        assertNull(tokens.getAccount(StreamingProvider.YOUTUBE))
+        assertEquals(earlier.signInId, tokens.pendingRemoval(StreamingProvider.YOUTUBE))
+
+        disk.commitsToFail = 1
+        assertFalse(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, earlier.signInId))
+        assertTrue(tokens.removeIfSameSignIn(StreamingProvider.YOUTUBE, earlier.signInId))
+        assertNull(tokenManager(disk.restarted()).getAccount(StreamingProvider.YOUTUBE))
     }
 
     private fun TestScope.tokenManager(disk: FakeTokenStorage) =
