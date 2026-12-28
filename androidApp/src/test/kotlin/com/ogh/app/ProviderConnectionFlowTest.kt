@@ -6,6 +6,8 @@ import com.ogh.app.oauth.FakeTokenStorage
 import com.ogh.app.oauth.PendingRemoval
 import com.ogh.app.oauth.SilentTokenLog
 import com.ogh.app.oauth.TokenManager
+import com.ogh.app.oauth.TwitchAuthException
+import com.ogh.app.oauth.TwitchDeviceAuthClient
 import com.ogh.app.oauth.TwitchDeviceAuthorization
 import com.ogh.app.viewmodel.StreamViewModel
 import com.ogh.shared.domain.Destination
@@ -31,6 +33,8 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -455,7 +459,7 @@ class ProviderConnectionFlowTest {
     /**
      * Review thread 5073734128: a sign-in superseded during its save never becomes the account
      * after a restart, whether the process dies between its write and its cleanup, before an
-     * unsuperseded sign-in is accepted, or the cleanup fails or throws. Its staged record comes
+     * unsuperseded sign-in is accepted, or the cleanup fails or throws. Its pending record comes
      * back as a pending removal: never usable, never shown as a destination, and revocable.
      */
     @Test
@@ -472,7 +476,7 @@ class ProviderConnectionFlowTest {
                 app.disk.beforeCommit = {
                     commits += 1
                     when (commits) {
-                        // The staged write: a Connect pressed now supersedes the sign-in.
+                        // The pending write: a Connect pressed now supersedes the sign-in.
                         1 -> {
                             if (mode != "crash before acceptance") app.vm.beginProviderSignIn(provider)
                             if (mode == "thrown cleanup") app.disk.failEncryption = true
@@ -500,15 +504,24 @@ class ProviderConnectionFlowTest {
                 assertEquals(earlier, restarted.tokens.getAccount(provider), mode)
                 assertFalse(restarted.row(provider)!!.enabled, mode)
                 assertEquals(PendingRemoval(signIn.signInId, signIn), restarted.tokens.pendingRemoval(provider), mode)
+                // Platforms shows "Removal not finished" beside the stored account.
+                assertTrue(provider in restarted.tokens.pendingRemovals.value, mode)
 
-                // Disconnect removes the account, then the unfinished sign-in, revoking each.
+                // Disconnect first finishes the unfinished sign-in and leaves the account alone,
+                // then removes the account, revoking each.
                 restarted.disconnect(provider)
                 advanceUntilIdle()
+                assertEquals(listOf(signIn), restarted.revoked, mode)
+                assertEquals("Finished removing an earlier ${provider.displayName} sign-in", restarted.messages.last(), mode)
+                assertEquals(earlier, restarted.tokens.getAccount(provider), mode)
+                assertNotNull(restarted.row(provider), mode)
+                assertNull(restarted.tokens.pendingRemoval(provider), mode)
+                assertEquals(ProviderChoice(earlier.signInId, false), restarted.settings.saved[provider], mode)
+                restarted.disconnect(provider)
+                advanceUntilIdle()
+                assertEquals(listOf(signIn, earlier), restarted.revoked, mode)
                 assertNull(restarted.tokens.getAccount(provider))
                 assertNull(restarted.row(provider))
-                restarted.disconnect(provider)
-                advanceUntilIdle()
-                assertEquals(listOf(earlier, signIn), restarted.revoked, mode)
                 assertNull(restarted.tokens.pendingRemoval(provider))
                 val clean = restarted.restarted()
                 assertNull(clean.tokens.getAccount(provider))
@@ -630,6 +643,246 @@ class ProviderConnectionFlowTest {
         assertFalse(started)
     }
 
+    /**
+     * Review thread 5074887445: when the wait for the capture service is cancelled, the service
+     * started for that preparation is stopped too, so its foreground notification does not stay.
+     * A wait that started the stream, or that gave up, leaves stopping to its caller.
+     */
+    @Test
+    fun cancelledServiceWait_stopsTheServiceItStarted() = flowTest {
+        val app = App(manual = listOf(manualDestination()))
+        assertTrue(app.vm.beginPreparing())
+        var stopped = 0
+        val wait = launch {
+            startWhenServiceReady(app.vm, { false }, attempts = 30, pollMs = 100, onCancelled = { stopped += 1 }) {}
+        }
+        advanceTimeBy(250)
+        assertEquals(0, stopped)
+
+        wait.cancel()
+        advanceUntilIdle()
+
+        assertEquals(1, stopped)
+        assertEquals(StreamState.IDLE, app.vm.streamState.value)
+        assertTrue(app.vm.beginPreparing())
+        val started = async {
+            startWhenServiceReady(app.vm, { true }, attempts = 3, pollMs = 100, onCancelled = { stopped += 1 }) {}
+        }
+        val gaveUp = async {
+            startWhenServiceReady(app.vm, { false }, attempts = 3, pollMs = 100, onCancelled = { stopped += 1 }) {}
+        }
+        advanceUntilIdle()
+        assertTrue(started.await())
+        assertFalse(gaveUp.await())
+        assertEquals(1, stopped)
+    }
+
+    /**
+     * Review thread 5074887510: cancelling endpoint resolution while it waits for a YouTube token
+     * refresh ends the wait at once, returns preparation to idle with no error and rethrows the
+     * cancellation; the refresh's late answer is ignored. A refresh that answers still returns
+     * its tokens or its failure.
+     */
+    @Test
+    fun cancelledYouTubeRefreshWait_returnsPreparationToIdleAndRethrows() = flowTest {
+        val app = App(manual = listOf(manualDestination()))
+        assertTrue(app.vm.beginPreparing())
+        val stale = account(StreamingProvider.YOUTUBE)
+        var lateAnswer: ((String, Long) -> Unit)? = null
+        var thrown: Throwable? = null
+        val resolving = launch {
+            try {
+                resolveForGoLive(app.vm) {
+                    awaitYouTubeRefresh(stale) { _, onSuccess, _ -> lateAnswer = onSuccess }
+                }
+            } catch (e: CancellationException) {
+                thrown = e
+                throw e
+            }
+        }
+        advanceUntilIdle()
+        assertNotNull(lateAnswer)
+        assertEquals(StreamState.PREPARING, app.vm.streamState.value)
+
+        resolving.cancel()
+        advanceUntilIdle()
+        val endedOnCancel = resolving.isCompleted
+        val stateOnCancel = app.vm.streamState.value
+        // Answers a wait that cancellation could not end, so the test finishes either way.
+        lateAnswer!!("late-access", 9L)
+        advanceUntilIdle()
+
+        assertTrue(endedOnCancel)
+        assertEquals(StreamState.IDLE, stateOnCancel)
+        assertTrue(thrown is CancellationException)
+        assertEquals("Stream preparation was interrupted. Go Live again.", app.vm.statusMessage.value)
+        assertTrue(app.vm.beginPreparing())
+        val refreshed = async {
+            resolveForGoLive(app.vm) { awaitYouTubeRefresh(stale) { _, onSuccess, _ -> onSuccess("fresh", 5L) } }
+        }
+        val failed = async {
+            resolveForGoLive(app.vm) { awaitYouTubeRefresh(stale) { _, _, onError -> onError("expired") } }
+        }
+        advanceUntilIdle()
+        assertEquals(stale.copy(accessToken = "fresh", expiresAtMs = 5L), refreshed.await().getOrThrow())
+        assertEquals("expired", failed.await().exceptionOrNull()?.message)
+    }
+
+    /**
+     * Review thread 5074887500 (and 5073734133): Disconnect renews a rejected Twitch access token,
+     * the save of the renewed tokens fails, and revoking them fails too. The renewed tokens are
+     * kept in memory as the ones to revoke, Platforms shows "Removal not finished", and the retry
+     * revokes them, not the consumed ones: in the same process while storage still fails, and
+     * after a restart once the retry wrote them.
+     */
+    @Test
+    fun failedSaveOfRenewedTwitchTokens_thenFailedRevocation_isRetriedWithThem() = flowTest {
+        val provider = StreamingProvider.TWITCH
+        for (restart in listOf(false, true)) {
+            val server = MockWebServer().apply { start() }
+            try {
+                val app = App(twitch = twitchClient(server))
+                val stored = app.signIn(provider)
+                app.toggle(provider)
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                server.enqueue(twitchJson(REFRESHED_TOKEN, 200))
+                server.enqueue(MockResponse().setResponseCode(503))
+                app.disk.commitsToFail = 1
+
+                app.disconnect(provider)
+                advanceUntilIdle()
+
+                val renewed = stored.copy(
+                    accessToken = "new-access-token",
+                    refreshToken = "new-refresh-token",
+                    expiresAtMs = 1_000L + 3_600_000L,
+                )
+                assertEquals("Could not revoke Twitch access. Check your connection and try again.", app.messages.last())
+                assertEquals(stored, app.tokens.getAccount(provider))
+                assertEquals(renewed, app.tokens.tokensToRevoke(provider, stored.signInId))
+                assertTrue(provider in app.tokens.pendingRemovals.value)
+                assertNotNull(app.row(provider))
+                assertEquals(
+                    listOf(revokeBody(stored.accessToken), refreshBody(stored.refreshToken!!), revokeBody("new-access-token")),
+                    List(3) { server.takeRequest().body.readUtf8() },
+                )
+
+                val retrying = if (restart) {
+                    // The retry writes the renewed tokens first; its revocation fails again.
+                    server.enqueue(MockResponse().setResponseCode(503))
+                    app.disconnect(provider)
+                    advanceUntilIdle()
+                    assertEquals(revokeBody("new-access-token"), server.takeRequest().body.readUtf8())
+                    assertEquals(renewed, app.tokens.getAccount(provider))
+                    app.restarted().also { assertEquals(renewed, it.tokens.tokensToRevoke(provider, stored.signInId)) }
+                } else {
+                    // Storage still fails when the retry writes them, so they are revoked from memory.
+                    app.disk.commitsToFail = 1
+                    app
+                }
+                server.enqueue(MockResponse().setResponseCode(200))
+                retrying.disconnect(provider)
+                advanceUntilIdle()
+
+                assertEquals(revokeBody("new-access-token"), server.takeRequest().body.readUtf8())
+                assertEquals("Disconnected from Twitch", retrying.messages.last())
+                assertNull(retrying.tokens.getAccount(provider))
+                assertTrue(retrying.tokens.pendingRemovals.value.isEmpty())
+                assertNull(retrying.row(provider))
+                assertNull(retrying.settings.saved[provider])
+                val clean = retrying.restarted()
+                assertNull(clean.tokens.getAccount(provider))
+                assertTrue(clean.tokens.pendingRemovals.value.isEmpty())
+            } finally {
+                server.shutdown()
+            }
+        }
+    }
+
+    /**
+     * Review architecture finding (f04c659, major): a new Twitch sign-in replaces the account
+     * while its Disconnect renews the rejected tokens. The renewed tokens are kept as a pending
+     * removal of their own, never written over the replacement, and when revoking them fails,
+     * the next Disconnect revokes them, before and after a restart, while the replacement keeps
+     * its account and destination. When that revocation succeeds, nothing of the old sign-in is
+     * left.
+     */
+    @Test
+    fun renewedTokensOfATwitchSignInReplacedDuringDisconnect_areRevokedWithoutTheReplacement() = flowTest {
+        val provider = StreamingProvider.TWITCH
+        for (mode in listOf("retry", "retry after restart", "revoked")) {
+            val server = MockWebServer().apply { start() }
+            try {
+                val app = App(twitch = twitchClient(server))
+                val earlier = app.signIn(provider)
+                val kept = CompletableDeferred<Unit>()
+                app.beforeKeep = kept
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                server.enqueue(twitchJson(REFRESHED_TOKEN, 200))
+                server.enqueue(MockResponse().setResponseCode(if (mode == "revoked") 200 else 503))
+                app.disconnect(provider)
+                advanceUntilIdle()
+
+                val replacement = app.signIn(provider)
+                kept.complete(Unit)
+                advanceUntilIdle()
+                app.beforeKeep = null
+
+                val renewed = earlier.copy(
+                    accessToken = "new-access-token",
+                    refreshToken = "new-refresh-token",
+                    expiresAtMs = 1_000L + 3_600_000L,
+                )
+                repeat(3) { server.takeRequest() }
+                assertEquals(replacement, app.tokens.getAccount(provider), mode)
+                assertTrue(app.row(provider)!!.enabled, mode)
+                if (mode == "revoked") {
+                    assertEquals(
+                        "Twitch was connected again during disconnection. The new connection was kept.",
+                        app.messages.last(),
+                    )
+                    assertTrue(app.tokens.pendingRemovals.value.isEmpty(), mode)
+                    assertTrue(app.restarted().tokens.pendingRemovals.value.isEmpty(), mode)
+                    continue
+                }
+                assertEquals(listOf(PendingRemoval(earlier.signInId, renewed)), app.tokens.pendingRemovalsOf(provider), mode)
+
+                val retrying = if (mode == "retry after restart") app.restarted() else app
+                assertEquals(listOf(PendingRemoval(earlier.signInId, renewed)), retrying.tokens.pendingRemovalsOf(provider), mode)
+                server.enqueue(MockResponse().setResponseCode(200))
+                retrying.disconnect(provider)
+                advanceUntilIdle()
+
+                assertEquals(revokeBody("new-access-token"), server.takeRequest().body.readUtf8(), mode)
+                assertEquals("Finished removing an earlier Twitch sign-in", retrying.messages.last(), mode)
+                assertEquals(replacement, retrying.tokens.getAccount(provider), mode)
+                assertTrue(retrying.row(provider)!!.enabled, mode)
+                assertTrue(retrying.tokens.pendingRemovals.value.isEmpty(), mode)
+                val clean = retrying.restarted()
+                assertEquals(replacement, clean.tokens.getAccount(provider), mode)
+                assertTrue(clean.row(provider)!!.enabled, mode)
+                assertTrue(clean.tokens.pendingRemovals.value.isEmpty(), mode)
+            } finally {
+                server.shutdown()
+            }
+        }
+    }
+
+    private fun twitchClient(server: MockWebServer): TwitchDeviceAuthClient {
+        val baseUrl = server.url("/").toString().removeSuffix("/")
+        return TwitchDeviceAuthClient(nowMs = { 1_000L }, identityBaseUrl = baseUrl, helixBaseUrl = baseUrl)
+    }
+
+    private fun twitchJson(body: String, code: Int) = MockResponse()
+        .setResponseCode(code)
+        .setHeader("Content-Type", "application/json")
+        .setBody(body)
+
+    private fun revokeBody(accessToken: String) = "client_id=$TWITCH_CLIENT_ID&token=$accessToken"
+
+    private fun refreshBody(refreshToken: String) =
+        "client_id=$TWITCH_CLIENT_ID&grant_type=refresh_token&refresh_token=$refreshToken"
+
     private fun deviceCode(userCode: String) = TwitchDeviceAuthorization(
         deviceCode = "device-$userCode",
         userCode = userCode,
@@ -662,6 +915,8 @@ class ProviderConnectionFlowTest {
         val disk: FakeTokenStorage = FakeTokenStorage(),
         val settings: FlowSettings = FlowSettings(),
         val manual: List<Destination> = emptyList(),
+        /** Revokes Twitch sign-ins over HTTP as MainActivity does, instead of the gated stand-in. */
+        val twitch: TwitchDeviceAuthClient? = null,
     ) {
         val tokens = TokenManager(disk, StandardTestDispatcher(scheduler), SilentTokenLog)
         val vm = StreamViewModel(providerSettings = settings).apply {
@@ -671,6 +926,8 @@ class ProviderConnectionFlowTest {
         val revoked = mutableListOf<ProviderAccount>()
         var revocation: CompletableDeferred<Boolean>? = null
         var revokeError: Throwable? = null
+        /** Holds a Twitch revocation after its refresh renewed the tokens, before they are kept. */
+        var beforeKeep: CompletableDeferred<Unit>? = null
 
         init {
             val scope = CoroutineScope(StandardTestDispatcher(scheduler) + SupervisorJob())
@@ -700,8 +957,21 @@ class ProviderConnectionFlowTest {
         fun disconnect(provider: StreamingProvider): Job? =
             startProviderDisconnect(vm, tokens, provider) { account ->
                 revoked += account
-                revokeError?.let { throw it }
-                revocation?.await() ?: true
+                val client = twitch
+                if (client != null && provider == StreamingProvider.TWITCH) {
+                    try {
+                        client.revokeAccount(TWITCH_CLIENT_ID, account) { rotated ->
+                            beforeKeep?.await()
+                            tokens.retainRotatedTokens(rotated)
+                        }
+                        true
+                    } catch (_: TwitchAuthException) {
+                        false
+                    }
+                } else {
+                    revokeError?.let { throw it }
+                    revocation?.await() ?: true
+                }
             }
 
         fun toggle(provider: StreamingProvider) {
@@ -725,6 +995,7 @@ class ProviderConnectionFlowTest {
             disk = disk.restarted(),
             settings = settings.copy().also { it.failReads = failReads },
             manual = manual,
+            twitch = twitch,
         )
     }
 
@@ -751,5 +1022,12 @@ class ProviderConnectionFlowTest {
             if (failWrites || failClears) throw IOException("Test clear error")
             saved.remove(provider)
         }
+    }
+
+    private companion object {
+        const val TWITCH_CLIENT_ID = "public-client"
+        const val INVALID_TOKEN = """{"status":400,"message":"Invalid token"}"""
+        const val REFRESHED_TOKEN =
+            """{"access_token":"new-access-token","expires_in":3600,"refresh_token":"new-refresh-token"}"""
     }
 }

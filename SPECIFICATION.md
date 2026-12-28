@@ -183,7 +183,14 @@ during disconnection is treated the same way: its switch is cleared only once
 removal of that sign-in is confirmed. When a failed write, such as a
 replacement sign-in, drops an earlier account that was never revoked, Ogh keeps
 that account's tokens in memory and Platforms offers Disconnect for it, which
-revokes them before finishing the removal.
+revokes them before finishing the removal. Each sign-in whose removal is not
+finished and whose tokens nobody revoked yet keeps them in its own pending
+record, apart from the account and from other pending records, and Platforms
+shows "Removal not finished" for its provider, also beside a stored account of
+that provider; Disconnect then first revokes and removes that earlier
+sign-in, leaving the stored account, its destination and its switch alone.
+A failed write is undone record by record, so it never removes a pending record
+it did not introduce.
 When storage drops an account, its destination is removed once configuration
 unlocks, keeping its saved switch. Sign-in
 completion (token exchange result, YouTube channel lookup, Twitch approval
@@ -193,12 +200,16 @@ when Connect is pressed, and only the latest attempt of a provider completes: a
 later Connect or a disconnect supersedes an earlier pending attempt, whatever
 order their authorizations return in, which then neither saves its account nor
 revokes it after a failed lookup. A Connect pressed while an earlier sign-in is
-being written supersedes it too: a new sign-in is first written as a staged
+being written supersedes it too: a new sign-in is first written as a pending
 record, which is never loaded as an account, and becomes the account only in
-one commit made after its attempt is checked again; a superseded one's staged
-record is removed. A staged record left by process death or a failed removal is
-loaded on restart as a pending removal: never usable, with Disconnect offered
-for it once no account of that provider is stored. A Twitch device code is
+one commit made after its attempt is checked again. A Connect pressed before
+that commit begins supersedes it, and its pending record is removed; one
+pressed while that commit runs is ordered after it, so the earlier sign-in is
+accepted and the newer attempt replaces it when it completes. A pending record
+left by process death, a failed removal or a failed acceptance is a pending
+removal: never usable, with Disconnect offered for it, in the same process and
+after restart. A new sign-in never overwrites another sign-in's pending record.
+A Twitch device code is
 opened and shown only while its Connect is the current attempt. A pending YouTube attempt is kept across
 activity recreation and adopted after process death unless a newer one began. A YouTube sign-in is
 stored only after its channel lookup succeeds, so a failed lookup leaves any
@@ -229,8 +240,13 @@ the session ends. Successful disconnection removes the account and
 destination before clearing the switch. Google's `invalid_token` answer counts
 as revoked. When Twitch rejects the access token, Ogh renews it with the
 refresh token and revokes the new one; Twitch refresh tokens are single-use,
-so the renewed tokens are saved for that sign-in before the revocation, and a
-retry after a failed revocation uses them. When Twitch rejects the refresh
+so the renewed tokens are kept for that sign-in before the new access token is
+revoked: held in memory first, then written to the account while its sign-in
+is stored, or to a pending record of their own when a new sign-in replaced it
+meanwhile. A retry after a failed revocation uses them, and first writes them
+again when that failed, so a later restart keeps them too; only process death
+before any of those writes succeeds loses them. The new access token is never
+revoked with tokens nobody keeps. When Twitch rejects the refresh
 token too, the account counts as revoked. If cleanup fails, Ogh warns the user and retries on startup for
 confirmed disconnected accounts; a choice saved for a replaced sign-in is also
 removed on startup.
@@ -415,7 +431,9 @@ The start sequence is ordered:
 Cancellation or denial aborts preparation, clears short-lived provider
 endpoints, releases partial service resources, and returns an actionable status.
 When the activity goes away while provider endpoints are resolved or while it
-waits for the service to start, preparation returns to `IDLE` with no error.
+waits for the service to start, preparation returns to `IDLE` with no error,
+and a capture service it started is stopped. Waiting for a YouTube token
+refresh during endpoint resolution is cancelled with it.
 Provider broadcasts are created only after capture consent to avoid abandoned
 remote broadcasts when permission is cancelled.
 

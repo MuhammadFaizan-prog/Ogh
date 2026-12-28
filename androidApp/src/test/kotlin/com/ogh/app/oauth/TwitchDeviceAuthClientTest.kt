@@ -206,6 +206,34 @@ class TwitchDeviceAuthClientTest {
         assertEquals(4, server.requestCount)
     }
 
+    /**
+     * Review thread 5074887500: when nobody keeps the renewed tokens, the new access token is not
+     * revoked, since a revocation failing then would leave a live grant with no tokens left to
+     * retry with. The attempt fails instead, so Disconnect reports it and can be retried.
+     */
+    @Test
+    fun revoke_neverRevokesRenewedTokensThatAreNotKept() = runBlocking<Unit> {
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(jsonResponse(REFRESHED_TOKEN))
+        server.enqueue(MockResponse().setResponseCode(200))
+        var offered: ProviderAccount? = null
+
+        assertFailsWith<TwitchAuthException> {
+            client.revokeAccount("public-client", twitchAccount()) {
+                offered = it
+                false
+            }
+        }
+
+        assertEquals("new-access-token", offered?.accessToken)
+        assertEquals("client_id=public-client&token=access-token", server.takeRequest().body.readUtf8())
+        assertEquals(
+            "client_id=public-client&grant_type=refresh_token&refresh_token=refresh-token",
+            server.takeRequest().body.readUtf8(),
+        )
+        assertEquals(2, server.requestCount)
+    }
+
     private fun twitchAccount() = ProviderAccount(
         provider = StreamingProvider.TWITCH,
         accessToken = "access-token",

@@ -84,7 +84,7 @@ fun AccountsScreen(
                 ProviderCard(
                     provider = provider,
                     account = account,
-                    removalPending = account == null && provider in pendingRemovals,
+                    removalPending = provider in pendingRemovals,
                     onConnect = { onConnect(provider) },
                     onDisconnect = { onDisconnect(provider) },
                 )
@@ -144,8 +144,10 @@ private fun ProviderCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = OghColors.OnSurfaceMuted,
                     )
-                } else if (removalPending) {
-                    // Its removal is not confirmed yet, so it can be disconnected again.
+                }
+                if (removalPending) {
+                    // An earlier sign-in's removal is not finished yet, so Disconnect finishes it,
+                    // before any account shown above.
                     Text(
                         text = "Removal not finished",
                         style = MaterialTheme.typography.bodySmall,

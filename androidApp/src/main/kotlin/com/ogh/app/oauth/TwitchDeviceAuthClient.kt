@@ -60,12 +60,14 @@ class TwitchDeviceAuthClient(
      *
      * Twitch refresh tokens are single-use, so the exchange consumes the stored one. The rotated
      * tokens are handed to [keepRotated] before the new access token is revoked, so a revocation
-     * that fails can be retried with them.
+     * that fails can be retried with them. When [keepRotated] reports that nobody keeps them, the
+     * new access token is not revoked and this throws, since a failure then would leave a live
+     * grant with no tokens to retry with.
      */
     suspend fun revokeAccount(
         clientId: String,
         account: ProviderAccount,
-        keepRotated: suspend (ProviderAccount) -> Unit = {},
+        keepRotated: suspend (ProviderAccount) -> Boolean = { true },
     ) {
         val first = requestRevoke(clientId, account.accessToken)
         if (first.code in 200..299) return
@@ -79,7 +81,7 @@ class TwitchDeviceAuthClient(
             refreshToken = refreshed.json.optString("refresh_token").ifEmpty { null },
             expiresAtMs = nowMs() + refreshed.json.optLong("expires_in") * 1_000,
         )
-        keepRotated(rotated)
+        if (!keepRotated(rotated)) throw TwitchAuthException("Could not keep the renewed Twitch tokens")
         if (requestRevoke(clientId, rotated.accessToken).code !in 200..299) {
             throw TwitchAuthException("Could not revoke Twitch access")
         }

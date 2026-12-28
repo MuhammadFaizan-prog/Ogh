@@ -63,6 +63,7 @@ class StreamViewModel(
     val destinationRepository = DestinationRepository()
     private val providerPreferenceLock = Mutex()
     private val disconnectingProviders = mutableSetOf<StreamingProvider>()
+    private val finishingRemovals = mutableSetOf<StreamingProvider>()
     private var destinationsRestored = false
     private var statusBeforeSwitchSaveError: String? = null
     /** Reads the sign-in of each provider's stored account, or null; set by [attachAccounts]. */
@@ -476,6 +477,32 @@ class StreamViewModel(
         removeProviderDestination(provider, signInId, revoke, forgetAccount)
         // A removal that could not be committed can still drop the account from memory.
         dropDestinationsWithoutAccount()
+    }
+
+    /**
+     * Finishes the unfinished removal of an earlier sign-in of [provider] while another account
+     * of it is stored: [revoke] revokes what that sign-in left, then [forget] removes its record.
+     * The stored account, its destination and its saved switch are left alone, and Go Live is not
+     * held up. Returns null while one is already being finished.
+     */
+    fun finishPendingRemoval(
+        provider: StreamingProvider,
+        revoke: suspend () -> Boolean,
+        forget: suspend () -> Boolean,
+    ): Job? {
+        if (!finishingRemovals.add(provider)) return null
+        return viewModelScope.launch {
+            try {
+                val message = when {
+                    !revoke() -> "Could not revoke ${provider.displayName} access. Check your connection and try again."
+                    !forget() -> "Could not remove the earlier ${provider.displayName} sign-in. Try again."
+                    else -> "Finished removing an earlier ${provider.displayName} sign-in"
+                }
+                destinationNotices.trySend(message)
+            } finally {
+                finishingRemovals -= provider
+            }
+        }
     }
 
     /**

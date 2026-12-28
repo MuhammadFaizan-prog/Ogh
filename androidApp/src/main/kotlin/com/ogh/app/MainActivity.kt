@@ -77,9 +77,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 import java.io.IOException
 
 /**
@@ -865,7 +865,7 @@ class MainActivity : ComponentActivity() {
         val twitchClient = twitchAuthClient
         val tokens = tokenManager
         startProviderDisconnect(viewModel, tokens, provider) { account ->
-            revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient, tokens::keepRotatedTokens)
+            revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient, tokens::retainRotatedTokens)
         }
     }
 
@@ -940,14 +940,8 @@ class MainActivity : ComponentActivity() {
         if (account.expiresAtMs > System.currentTimeMillis() + TOKEN_EXPIRY_SKEW_MS) {
             return account
         }
-        val refreshed = suspendCoroutine { continuation ->
-            oauthManager.refreshToken(
-                account = account,
-                onSuccess = { accessToken, expiresAtMs ->
-                    continuation.resume(account.copy(accessToken = accessToken, expiresAtMs = expiresAtMs))
-                },
-                onError = { continuation.resumeWithException(IllegalStateException(it)) },
-            )
+        val refreshed = awaitYouTubeRefresh(account) { stale, onSuccess, onError ->
+            oauthManager.refreshToken(account = stale, onSuccess = onSuccess, onError = onError)
         }
         // The token belongs to the sign-in that requested it; a newer sign-in keeps its own.
         if (!tokenManager.replaceIfSameSignIn(refreshed)) error(refreshNotSavedMessage(refreshed))
@@ -1042,13 +1036,8 @@ class MainActivity : ComponentActivity() {
     /** Creates short-lived provider broadcasts only after all capture permissions are granted. */
     private fun resolveEndpointsAndStartService(resultCode: Int?, data: Intent?) {
         lifecycleScope.launch {
-            val resolved = try {
-                resolveProviderEndpoints()
-            } catch (e: CancellationException) {
-                // This Activity went away mid-preparation; nothing failed, so Go Live is offered again.
-                viewModel.preparationInterrupted()
-                throw e
-            } catch (e: Exception) {
+            // When this Activity goes away mid-preparation nothing failed, so Go Live is offered again.
+            val resolved = resolveForGoLive(viewModel) { resolveProviderEndpoints() }.getOrElse { e ->
                 val message = e.message ?: "Could not prepare connected accounts"
                 viewModel.preparationFailed(message)
                 Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
@@ -1081,6 +1070,7 @@ class MainActivity : ComponentActivity() {
                 serviceReady = { ScreenCaptureService.instance != null },
                 attempts = SERVICE_START_ATTEMPTS,
                 pollMs = SERVICE_START_POLL_MS,
+                onCancelled = { stopService(serviceIntent) },
             ) { viewModel.startPreparedStream(resultCode, data) }
             if (started) return@launch
             viewModel.preparationFailed("Failed to start streaming service")
@@ -1245,6 +1235,7 @@ internal suspend fun startWhenServiceReady(
     serviceReady: () -> Boolean,
     attempts: Int,
     pollMs: Long,
+    onCancelled: () -> Unit = {},
     start: () -> Unit,
 ): Boolean {
     try {
@@ -1256,6 +1247,8 @@ internal suspend fun startWhenServiceReady(
             delay(pollMs)
         }
     } catch (e: CancellationException) {
+        // The service started for this preparation is stopped too, so no notification stays.
+        onCancelled()
         viewModel.preparationInterrupted()
         throw e
     }
@@ -1263,9 +1256,50 @@ internal suspend fun startWhenServiceReady(
 }
 
 /**
+ * Runs [resolve], the provider endpoint resolution of Go Live, and returns its result or its
+ * failure. When it is cancelled, such as when the Activity is destroyed, preparation returns to
+ * idle with no error so Go Live is offered again, and the cancellation is rethrown.
+ */
+internal suspend fun <T> resolveForGoLive(viewModel: StreamViewModel, resolve: suspend () -> T): Result<T> =
+    try {
+        Result.success(resolve())
+    } catch (e: CancellationException) {
+        viewModel.preparationInterrupted()
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+/**
+ * Waits for [refresh] to renew the access token of the YouTube [account]. The wait is cancellable,
+ * so cancelling endpoint resolution does not wait for the token request; its late answer is
+ * ignored.
+ */
+internal suspend fun awaitYouTubeRefresh(
+    account: ProviderAccount,
+    refresh: (
+        account: ProviderAccount,
+        onSuccess: (accessToken: String, expiresAtMs: Long) -> Unit,
+        onError: (String) -> Unit,
+    ) -> Unit,
+): ProviderAccount = suspendCancellableCoroutine { continuation ->
+    refresh(
+        account,
+        { accessToken, expiresAtMs ->
+            if (continuation.isActive) {
+                continuation.resume(account.copy(accessToken = accessToken, expiresAtMs = expiresAtMs))
+            }
+        },
+        { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+    )
+}
+
+/**
  * Disconnects [provider] in [viewModel]: the stored account, or a sign-in whose removal is still
- * pending in [tokens] (see [com.ogh.app.oauth.PendingRemoval]). [revokeAccess] revokes the stored
- * account, or the tokens a pending removal still holds; a pending removal whose sign-in was
+ * pending in [tokens] (see [com.ogh.app.oauth.PendingRemoval]). While an account is stored, an
+ * earlier sign-in's unfinished removal is finished first, leaving that account alone. [revokeAccess]
+ * revokes the tokens [TokenManager.tokensToRevoke] gives for the sign-in, which are renewed ones
+ * when a refresh made by an earlier attempt rotated them; a pending removal whose sign-in was
  * revoked already only finishes its removal. Returns null when nothing is left to disconnect.
  */
 internal fun startProviderDisconnect(
@@ -1275,15 +1309,45 @@ internal fun startProviderDisconnect(
     revokeAccess: suspend (ProviderAccount) -> Boolean,
 ): Job? {
     val account = tokens.getAccount(provider)
-    val pending = tokens.pendingRemoval(provider)
-    val signInId = account?.signInId ?: pending?.signInId ?: return null
-    val toRevoke = account ?: pending?.accountToRevoke
+    val pending = tokens.pendingRemovalsOf(provider)
+    val earlier = pending.firstOrNull { it.signInId != account?.signInId }
+    if (account != null && earlier != null) {
+        val signInId = earlier.signInId
+        return viewModel.finishPendingRemoval(
+            provider,
+            revoke = { revokeSignIn(tokens, provider, signInId, revokeAccess) },
+            // Its record may already be gone with the revocation (see revokeSignIn).
+            forget = {
+                tokens.removeIfSameSignIn(provider, signInId) ||
+                    tokens.pendingRemovalsOf(provider).none { it.signInId == signInId }
+            },
+        )
+    }
+    val signInId = account?.signInId ?: pending.firstOrNull()?.signInId ?: return null
     return viewModel.disconnectProvider(
         provider,
         signInId,
-        revoke = { toRevoke == null || revokeAccess(toRevoke) },
+        revoke = { revokeSignIn(tokens, provider, signInId, revokeAccess) },
         forgetAccount = { tokens.removeIfSameSignIn(provider, signInId) },
     )
+}
+
+/**
+ * Revokes what the sign-in [signInId] of [provider] left in [tokens]. Renewed tokens held only in
+ * memory are written first, so a revocation that fails again can be retried after a restart too.
+ * Once revoked, a pending record of that sign-in beside a newer stored account goes as well.
+ */
+private suspend fun revokeSignIn(
+    tokens: TokenManager,
+    provider: StreamingProvider,
+    signInId: String,
+    revokeAccess: suspend (ProviderAccount) -> Boolean,
+): Boolean {
+    tokens.saveRetainedTokens(provider, signInId)
+    val toRevoke = tokens.tokensToRevoke(provider, signInId) ?: return true
+    if (!revokeAccess(toRevoke)) return false
+    tokens.forgetRevokedPending(provider, signInId)
+    return true
 }
 
 /** Returns false when the provider could not revoke the account. */
@@ -1299,11 +1363,13 @@ private suspend fun revokeProviderAccess(
             StreamingProvider.YOUTUBE ->
                 googleRevoker.revoke(account.refreshToken ?: account.accessToken)
             StreamingProvider.TWITCH ->
-                // A refresh made to revoke rotates Twitch's single-use tokens; they are saved first,
-                // so a retry after a failed revocation uses them.
-                twitchClient.revokeAccount(twitchClientId ?: error("Configure the Twitch client ID"), account) {
-                    keepRotated(it)
-                }
+                // A refresh made to revoke rotates Twitch's single-use tokens; they are kept first,
+                // and revoked only once kept, so a retry after a failed revocation uses them.
+                twitchClient.revokeAccount(
+                    twitchClientId ?: error("Configure the Twitch client ID"),
+                    account,
+                    keepRotated,
+                )
         }
     }
     true
