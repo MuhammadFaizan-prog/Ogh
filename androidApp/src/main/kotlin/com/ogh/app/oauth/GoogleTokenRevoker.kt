@@ -22,6 +22,8 @@ class GoogleTokenRevoker(
 
         httpClient.newCall(request).execute().use { response ->
             // An already invalid token leaves nothing to revoke, so local cleanup can go ahead.
+            // Needed for #37: Disconnect clears the saved switch only once access is really
+            // removed, so a token Google already invalidated must count as removed.
             if (response.code == 400 && errorCode(response.body.string()) == INVALID_TOKEN) return
             if (!response.isSuccessful) {
                 throw GoogleRevocationException(response.code)

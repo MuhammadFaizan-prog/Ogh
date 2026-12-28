@@ -401,7 +401,8 @@ class StreamViewModel(
 
     /**
      * Starts a sign-in attempt of [provider] when Connect is pressed, superseding any earlier one,
-     * and returns its ID for [completeProviderSignIn].
+     * and returns its ID for [completeProviderSignIn]. Needed for #37: only the latest attempt is
+     * stored, so a stale sign-in never inherits or overwrites a restored switch.
      */
     fun beginProviderSignIn(provider: StreamingProvider): String =
         UUID.randomUUID().toString().also { orderAttempt { signInAttempts[provider] = it } }
@@ -826,6 +827,8 @@ class StreamViewModel(
     /**
      * Returns to idle when preparation was cut short without failing, such as when the Activity
      * resolving provider endpoints is destroyed, so Go Live is offered again with no error.
+     * Needed for #37: restored provider destinations are used at Go Live, so preparation must not
+     * stay stuck when it is cut short while they resolve.
      */
     fun preparationInterrupted() {
         if (_streamState.value != StreamState.PREPARING) return

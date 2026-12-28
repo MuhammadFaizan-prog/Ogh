@@ -16,6 +16,7 @@ import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.UnconfirmedRevocation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -891,13 +892,13 @@ class ProviderConnectionFlowTest {
                 retrying.disconnect(provider)
                 advanceUntilIdle()
 
-                assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, retrying.messages.last())
+                assertEquals(revocationUnconfirmedMessage(stored), retrying.messages.last())
                 assertEquals(stored, retrying.tokens.getAccount(provider))
                 assertFalse(retrying.row(provider)!!.enabled)
                 assertEquals(ProviderChoice(stored.signInId, false), retrying.settings.saved[provider])
                 repeat(2) { server.takeRequest() }
-                assertEquals(setOf(provider), retrying.tokens.unconfirmedRevocations.value)
-                assertTrue(retrying.tokens.acknowledgeUnconfirmedRevocations(provider))
+                assertEquals(setOf(provider), retrying.tokens.unconfirmedRevocations.value.keys)
+                assertTrue(retrying.tokens.acknowledgeUnconfirmedRevocation(provider, stored.signInId))
 
                 server.enqueue(twitchJson(INVALID_TOKEN, 400))
                 server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
@@ -993,8 +994,9 @@ class ProviderConnectionFlowTest {
      * a process that dies before the warning shows comes back with it, as the account or as an
      * earlier sign-in beside a newer account. Until the user acknowledges it, Disconnect reports
      * it again without calling Twitch and never reports success or removes anything; once
-     * acknowledged, the next Disconnect finishes. A mark that could not be stored leaves the
-     * renewal mark, so the next Disconnect fails closed again.
+     * acknowledged, the next Disconnect finishes. A mark that could not be stored is reported as
+     * such (review thread 5079882095: never ignored), and leaves the renewal mark, so the next
+     * Disconnect fails closed again.
      */
     @Test
     fun unconfirmedTwitchRevocation_staysShownAcrossRestartUntilAcknowledged() = flowTest {
@@ -1015,7 +1017,10 @@ class ProviderConnectionFlowTest {
                 advanceUntilIdle()
                 app.disk.commitsToFail = 0
                 repeat(2) { server.takeRequest() }
-                assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, app.messages.last(), mode)
+                // A mark that could not be stored is reported as such, and nothing is removed.
+                val expected = if (mode == "mark not stored") revocationUnconfirmedNotSavedMessage(stored) else revocationUnconfirmedMessage(stored)
+                assertEquals(expected, app.messages.last(), mode)
+                assertFalse(app.messages.any { it.startsWith("Disconnected from") || it.startsWith("Finished removing") }, mode)
 
                 // The process dies right after the revocation, before the warning is shown.
                 val restarted = app.restarted()
@@ -1029,23 +1034,23 @@ class ProviderConnectionFlowTest {
                     restarted.disconnect(provider)
                     advanceUntilIdle()
                     repeat(2) { server.takeRequest() }
-                    assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, restarted.messages.last(), mode)
+                    assertEquals(revocationUnconfirmedMessage(stored), restarted.messages.last(), mode)
                 }
-                assertEquals(setOf(provider), restarted.tokens.unconfirmedRevocations.value, mode)
-                assertEquals(setOf(provider), restarted.restarted().tokens.unconfirmedRevocations.value, mode)
+                assertEquals(setOf(provider), restarted.tokens.unconfirmedRevocations.value.keys, mode)
+                assertEquals(setOf(provider), restarted.restarted().tokens.unconfirmedRevocations.value.keys, mode)
 
                 // Disconnect does not finish while it is shown, and does not call Twitch.
                 val requests = server.requestCount
                 restarted.disconnect(provider)
                 advanceUntilIdle()
                 assertEquals(requests, server.requestCount, mode)
-                assertEquals(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE, restarted.messages.last(), mode)
+                assertEquals(revocationUnconfirmedMessage(stored), restarted.messages.last(), mode)
                 assertFalse(restarted.messages.any { it.startsWith("Disconnected from") || it.startsWith("Finished removing") }, mode)
                 assertEquals(stored, restarted.tokens.tokensToRevoke(provider, stored.signInId), mode)
                 assertEquals(newer ?: stored, restarted.tokens.getAccount(provider), mode)
                 assertNotNull(restarted.row(provider), mode)
 
-                assertTrue(restarted.tokens.acknowledgeUnconfirmedRevocations(provider), mode)
+                assertTrue(restarted.tokens.acknowledgeUnconfirmedRevocation(provider, stored.signInId), mode)
                 assertTrue(restarted.restarted().tokens.unconfirmedRevocations.value.isEmpty(), mode)
                 server.enqueue(twitchJson(INVALID_TOKEN, 400))
                 server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
@@ -1063,6 +1068,106 @@ class ProviderConnectionFlowTest {
                 }
                 assertNull(restarted.tokens.tokensToRevoke(provider, stored.signInId), mode)
                 assertNull(restarted.restarted().tokens.tokensToRevoke(provider, stored.signInId), mode)
+            } finally {
+                server.shutdown()
+            }
+        }
+    }
+
+    /**
+     * Review thread 5079882095 (CodeRabbit, 2026-12-29): an earlier Twitch sign-in is being
+     * disconnected beside another connected account, and a new sign-in of the earlier sign-in's
+     * channel completes before or after that revocation finishes. When Twitch cannot confirm the
+     * revocation and the new sign-in completed while it was in flight, the warning is stored for
+     * that sign-in, named by its account, and shown again after a restart, beside the new account;
+     * once acknowledged, the next Disconnect finishes it and keeps the new account. When the new
+     * sign-in completed after the outcome was recorded, it takes the earlier sign-in over with its
+     * warning, as before. When the revocation succeeds, its renewed tokens are kept, revoked,
+     * and nothing of the earlier sign-in is left. The new account and its destination stay.
+     */
+    @Test
+    fun sameChannelSignInDuringATwitchRevocation_keepsItsOutcome() = flowTest {
+        val provider = StreamingProvider.TWITCH
+        for (signInFirst in listOf(true, false)) for (confirmed in listOf(false, true)) for (restart in listOf(false, true)) {
+            val mode = "signInFirst=$signInFirst confirmed=$confirmed restart=$restart"
+            val server = MockWebServer().apply { start() }
+            try {
+                var app = App(twitch = twitchClient(server))
+                val earlier = ProviderAccount(provider, "earlier-access", "earlier-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+                app.connect(provider) { earlier }
+                advanceUntilIdle()
+                val other = app.signIn(provider)
+                assertEquals(listOf(earlier.signInId), app.tokens.pendingRemovalsOf(provider).map { it.signInId }, mode)
+                val again = ProviderAccount(provider, "again-access", "again-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+                if (!confirmed) {
+                    // An earlier exchange of the earlier sign-in lost its renewed tokens.
+                    assertTrue(app.tokens.beginRenewal(earlier), mode)
+                }
+
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                if (confirmed) {
+                    server.enqueue(twitchJson(REFRESHED_TOKEN, 200))
+                    server.enqueue(MockResponse().setResponseCode(200))
+                } else {
+                    server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
+                }
+                val connecting = app
+                if (signInFirst) {
+                    connecting.onBeginRenewal = {
+                        connecting.onBeginRenewal = null
+                        connecting.connect(provider) { again }.join()
+                    }
+                }
+                app.disconnect(provider)
+                advanceUntilIdle()
+                if (!signInFirst) {
+                    app.connect(provider) { again }
+                    advanceUntilIdle()
+                }
+                repeat(if (confirmed) 3 else 2) { server.takeRequest() }
+                assertEquals(again, app.tokens.getAccount(provider), mode)
+
+                if (confirmed) {
+                    assertEquals("Finished removing an earlier Twitch sign-in", app.messages.last { !it.startsWith("Connected to") }, mode)
+                } else {
+                    assertEquals(revocationUnconfirmedMessage(earlier), app.messages.last { !it.startsWith("Connected to") }, mode)
+                }
+                if (restart) app = app.restarted()
+
+                assertEquals(again, app.tokens.getAccount(provider), mode)
+                assertTrue(app.row(provider)!!.enabled, mode)
+                assertEquals(other, app.tokens.tokensToRevoke(provider, other.signInId), mode)
+                if (confirmed) {
+                    assertNull(app.tokens.tokensToRevoke(provider, earlier.signInId), mode)
+                    assertTrue(app.tokens.unconfirmedRevocations.value.isEmpty(), mode)
+                    continue
+                }
+                if (!signInFirst) {
+                    // The new sign-in landed once the outcome was recorded: it took the earlier
+                    // sign-in over, with its warning, which still names the account.
+                    val handedOver = UnconfirmedRevocation(provider, again.signInId, "streamer")
+                    assertNull(app.tokens.tokensToRevoke(provider, earlier.signInId), mode)
+                    assertEquals(mapOf(provider to listOf(handedOver)), app.tokens.unconfirmedRevocations.value, mode)
+                    assertEquals(mapOf(provider to listOf(handedOver)), app.restarted().tokens.unconfirmedRevocations.value, mode)
+                    assertTrue(app.tokens.acknowledgeUnconfirmedRevocation(provider, again.signInId), mode)
+                    assertTrue(app.restarted().tokens.unconfirmedRevocations.value.isEmpty(), mode)
+                    continue
+                }
+                val warning = UnconfirmedRevocation(provider, earlier.signInId, "streamer")
+                assertEquals(mapOf(provider to listOf(warning)), app.tokens.unconfirmedRevocations.value, mode)
+                assertEquals(mapOf(provider to listOf(warning)), app.restarted().tokens.unconfirmedRevocations.value, mode)
+                assertEquals(earlier, app.tokens.tokensToRevoke(provider, earlier.signInId), mode)
+
+                assertTrue(app.tokens.acknowledgeUnconfirmedRevocation(provider, earlier.signInId), mode)
+                server.enqueue(twitchJson(INVALID_TOKEN, 400))
+                server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
+                app.disconnect(provider)
+                advanceUntilIdle()
+                repeat(2) { server.takeRequest() }
+                assertEquals("Finished removing an earlier Twitch sign-in", app.messages.last(), mode)
+                assertEquals(again, app.tokens.getAccount(provider), mode)
+                assertTrue(app.row(provider)!!.enabled, mode)
+                assertNull(app.restarted().tokens.tokensToRevoke(provider, earlier.signInId), mode)
             } finally {
                 server.shutdown()
             }
@@ -1232,8 +1337,10 @@ class ProviderConnectionFlowTest {
                         sessionList = app.vm.destinationRepository.destinations.value
                     }
                     9 -> if (provider in app.tokens.unconfirmedRevocations.value && random.nextBoolean()) {
-                        trace += "$step acknowledge ${provider.name}"
-                        app.scope.launch { app.tokens.acknowledgeUnconfirmedRevocations(provider) }
+                        val marks = app.tokens.unconfirmedRevocations.value.getValue(provider)
+                        val acknowledged = marks[random.nextInt(marks.size)]
+                        trace += "$step acknowledge ${provider.name} ${acknowledged.signInId}"
+                        app.scope.launch { app.tokens.acknowledgeUnconfirmedRevocation(provider, acknowledged.signInId) }
                     } else {
                         trace += "$step idle"
                     }
@@ -1266,7 +1373,7 @@ class ProviderConnectionFlowTest {
                 advanceUntilIdle()
                 app.disk.commitsToFail = 0
                 // No Disconnect finishes for a provider whose unconfirmed revocation was shown.
-                for (p in unconfirmed) {
+                for (p in unconfirmed.keys) {
                     val finished = app.messages.drop(reported).any {
                         it == "Disconnected from ${p.displayName}" || it == "Finished removing an earlier ${p.displayName} sign-in"
                     }
@@ -1358,6 +1465,8 @@ class ProviderConnectionFlowTest {
         var beforeKeep: CompletableDeferred<Unit>? = null
         /** Runs right before renewed Twitch tokens are kept. */
         var onKeep: (() -> Unit)? = null
+        /** Runs once a Twitch revocation recorded that it exchanges the refresh token, before it does. */
+        var onBeginRenewal: (suspend () -> Unit)? = null
 
         val scope = CoroutineScope(StandardTestDispatcher(scheduler) + SupervisorJob())
 
@@ -1402,7 +1511,9 @@ class ProviderConnectionFlowTest {
                                 onKeep?.invoke()
                                 tokens.retainRotatedTokens(rotated)
                             },
-                            beginRenewal = tokens::beginRenewal,
+                            beginRenewal = { renewing ->
+                                tokens.beginRenewal(renewing).also { onBeginRenewal?.invoke() }
+                            },
                             renewalMayBeLost = tokens.renewalUnconfirmed(account.provider, account.signInId),
                         )
                         true

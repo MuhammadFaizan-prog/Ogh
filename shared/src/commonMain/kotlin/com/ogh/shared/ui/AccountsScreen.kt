@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -20,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.ogh.shared.ui.theme.OghColors
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.UnconfirmedRevocation
 
 /**
  * Account management screen.
@@ -34,8 +36,8 @@ fun AccountsScreen(
     onDisconnect: (StreamingProvider) -> Unit,
     onBack: () -> Unit,
     pendingRemovals: Set<StreamingProvider> = emptySet(),
-    unconfirmedRevocations: Set<StreamingProvider> = emptySet(),
-    onAcknowledgeUnconfirmed: (StreamingProvider) -> Unit = {},
+    unconfirmedRevocations: Map<StreamingProvider, List<UnconfirmedRevocation>> = emptyMap(),
+    onAcknowledgeUnconfirmed: (UnconfirmedRevocation) -> Unit = {},
 ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -90,8 +92,12 @@ fun AccountsScreen(
                     onConnect = { onConnect(provider) },
                     onDisconnect = { onDisconnect(provider) },
                 )
-                if (provider in unconfirmedRevocations) {
-                    UnconfirmedRevocationNotice(provider) { onAcknowledgeUnconfirmed(provider) }
+                // One notice per sign-in, naming its own account, which can be an earlier sign-in
+                // beside the account shown above.
+                unconfirmedRevocations[provider].orEmpty().forEach { revocation ->
+                    key(revocation.signInId) {
+                        UnconfirmedRevocationNotice(revocation) { onAcknowledgeUnconfirmed(revocation) }
+                    }
                 }
             }
 
@@ -102,28 +108,28 @@ fun AccountsScreen(
 
 /**
  * Stays until acknowledged, also after a restart: the provider could not confirm that Ogh's access
- * was removed, and Disconnect does not finish that sign-in before the user confirms removing Ogh
- * in the provider's settings.
+ * to the account [revocation] names was removed, and Disconnect does not finish that sign-in before
+ * the user confirms removing Ogh from that account in the provider's settings.
  */
 @Composable
-private fun UnconfirmedRevocationNotice(provider: StreamingProvider, onAcknowledge: () -> Unit) {
+private fun UnconfirmedRevocationNotice(revocation: UnconfirmedRevocation, onAcknowledge: () -> Unit) {
     Card(
         shape = RoundedCornerShape(8.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             Text(
-                text = "Revocation not confirmed. Remove Ogh under Connections in your ${provider.displayName} settings.",
+                text = revocation.instruction,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
             TextButton(
                 onClick = onAcknowledge,
                 modifier = Modifier.semantics {
-                    contentDescription = "I removed Ogh in ${provider.displayName} settings"
+                    contentDescription = revocation.acknowledgement
                 },
             ) {
-                Text("I removed it", style = MaterialTheme.typography.labelMedium)
+                Text(revocation.acknowledgement, style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -181,7 +187,9 @@ private fun ProviderCard(
                 }
                 if (removalPending) {
                     // An earlier sign-in's removal is not finished yet, so Disconnect finishes it,
-                    // before any account shown above.
+                    // before any account shown above. Needed for #37: a sign-in and its saved
+                    // switch are removed only once access is really removed, so removals can be
+                    // pending.
                     Text(
                         text = "Removal not finished",
                         style = MaterialTheme.typography.bodySmall,

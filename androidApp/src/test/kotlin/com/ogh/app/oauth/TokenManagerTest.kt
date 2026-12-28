@@ -3,6 +3,7 @@ package com.ogh.app.oauth
 import com.ogh.app.data.ProviderChoice
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.UnconfirmedRevocation
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -452,7 +453,7 @@ class TokenManagerTest {
             var app = tokenManager(disk.restarted())
             assertTrue(app.revocationUnconfirmed(twitch, stored.signInId), "replaced=$replaced")
             assertFalse(app.renewalUnconfirmed(twitch, stored.signInId))
-            assertEquals(setOf(twitch), app.unconfirmedRevocations.value)
+            assertEquals(setOf(twitch), app.unconfirmedRevocations.value.keys)
             assertFalse(app.removeIfSameSignIn(twitch, stored.signInId))
             assertFalse(app.forgetRevokedPending(twitch, stored.signInId))
             assertEquals(stored, app.tokensToRevoke(twitch, stored.signInId))
@@ -461,11 +462,11 @@ class TokenManagerTest {
             val appDisk = disk.restarted()
             app = tokenManager(appDisk)
             appDisk.commitsToFail = 1
-            assertFalse(app.acknowledgeUnconfirmedRevocations(twitch))
-            assertEquals(setOf(twitch), app.unconfirmedRevocations.value)
+            assertFalse(app.acknowledgeUnconfirmedRevocation(twitch, stored.signInId))
+            assertEquals(setOf(twitch), app.unconfirmedRevocations.value.keys)
             assertTrue(tokenManager(appDisk.restarted()).revocationUnconfirmed(twitch, stored.signInId))
 
-            assertTrue(app.acknowledgeUnconfirmedRevocations(twitch))
+            assertTrue(app.acknowledgeUnconfirmedRevocation(twitch, stored.signInId))
             assertTrue(app.unconfirmedRevocations.value.isEmpty())
             val acknowledged = tokenManager(appDisk.restarted())
             assertFalse(acknowledged.revocationUnconfirmed(twitch, stored.signInId))
@@ -495,8 +496,166 @@ class TokenManagerTest {
         assertTrue(tokens.saveNewSignIn(again))
         assertNull(tokens.tokensToRevoke(twitch, stored.signInId))
         assertTrue(tokenManager(disk.restarted()).revocationUnconfirmed(twitch, again.signInId))
-        assertEquals(setOf(twitch), tokens.unconfirmedRevocations.value)
+        assertEquals(setOf(twitch), tokens.unconfirmedRevocations.value.keys)
     }
+
+    /**
+     * Review thread 5079882116 (CodeRabbit, 2026-12-29): the warning about an unconfirmed
+     * revocation names the account of the sign-in it is about, which can be an earlier sign-in
+     * beside another connected account, and acknowledging it clears only that sign-in's mark.
+     * Two Twitch sign-ins, one marked: acknowledging the other changes nothing, acknowledging the
+     * marked one clears it and leaves the account as it was. With two marks, each has its own
+     * warning and acknowledging one keeps the other. All of it across restarts.
+     */
+    @Test
+    fun unconfirmedRevocation_isNamedAndAcknowledgedForItsOwnSignInOnly() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val earlier = ProviderAccount(twitch, "a1", "r1", 1L, "first_login", "c1")
+        val account = ProviderAccount(twitch, "b1", "s1", 1L, "second_login", "c2")
+        assertTrue(tokens.saveNewSignIn(earlier))
+        assertTrue(tokens.saveNewSignIn(account))
+        assertTrue(tokens.markRevocationUnconfirmed(twitch, earlier.signInId))
+
+        val earlierWarning = UnconfirmedRevocation(twitch, earlier.signInId, "first_login")
+        for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+            assertEquals(mapOf(twitch to listOf(earlierWarning)), app.unconfirmedRevocations.value)
+        }
+
+        // Acknowledging the account's sign-in, which has no mark, leaves the earlier one's.
+        assertTrue(tokens.acknowledgeUnconfirmedRevocation(twitch, account.signInId))
+        assertTrue(tokens.revocationUnconfirmed(twitch, earlier.signInId))
+        assertTrue(tokenManager(disk.restarted()).revocationUnconfirmed(twitch, earlier.signInId))
+
+        assertTrue(tokens.acknowledgeUnconfirmedRevocation(twitch, earlier.signInId))
+        for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+            assertTrue(app.unconfirmedRevocations.value.isEmpty())
+            assertFalse(app.revocationUnconfirmed(twitch, earlier.signInId))
+            assertEquals(earlier, app.tokensToRevoke(twitch, earlier.signInId))
+            assertEquals(account, app.getAccount(twitch))
+        }
+
+        // Two marks: one warning each, oldest first; acknowledging one keeps the other.
+        assertTrue(tokens.markRevocationUnconfirmed(twitch, earlier.signInId))
+        assertTrue(tokens.markRevocationUnconfirmed(twitch, account.signInId))
+        val accountWarning = UnconfirmedRevocation(twitch, account.signInId, "second_login")
+        assertEquals(listOf(earlierWarning, accountWarning), tokenManager(disk.restarted()).unconfirmedRevocations.value[twitch])
+        assertTrue(tokens.acknowledgeUnconfirmedRevocation(twitch, earlier.signInId))
+        for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+            assertEquals(mapOf(twitch to listOf(accountWarning)), app.unconfirmedRevocations.value)
+            assertFalse(app.revocationUnconfirmed(twitch, earlier.signInId))
+            assertTrue(app.revocationUnconfirmed(twitch, account.signInId))
+        }
+    }
+
+    /**
+     * Review thread 5079882095 (CodeRabbit, 2026-12-29): a new sign-in of the same channel lands
+     * while the revocation of an earlier sign-in of that channel is in flight, the account or an
+     * earlier sign-in beside another account. Its record is not handed over: it stays a pending
+     * removal until the outcome is recorded, so an unconfirmed revocation is always stored (and
+     * named), and renewed tokens of a confirmed one are kept and then removed. One that lands after
+     * an unconfirmed outcome was recorded takes the sign-in over with its warning, as before. A
+     * revocation that
+     * fails hands it over once it ends, unless renewed tokens of it may be lost, which keeps it
+     * failing closed. Both completion orders, every outcome, checked again after restarts. A
+     * same-channel sign-in without a revocation in flight is still handed over silently.
+     */
+    @Test
+    fun sameChannelSignIn_duringARevocation_keepsTheRecordUntilItsOutcome() = runTest {
+        for (earlierBeside in listOf(false, true)) for (signInFirst in listOf(true, false)) for (outcome in Outcome.entries) {
+            val mode = "earlierBeside=$earlierBeside signInFirst=$signInFirst outcome=$outcome"
+            val confirmed = outcome == Outcome.CONFIRMED
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val revoking = ProviderAccount(twitch, "a1", "r1", 1L, "streamer", "c1")
+            assertTrue(tokens.saveNewSignIn(revoking), mode)
+            val other = ProviderAccount(twitch, "b1", "s1", 1L, "someone_else", "c2")
+            if (earlierBeside) assertTrue(tokens.saveNewSignIn(other), mode)
+            val again = ProviderAccount(twitch, "a2", "r2", 1L, "streamer", "c1")
+
+            // The revocation starts and begins exchanging the refresh token.
+            tokens.retireSignIn(revoking.signInId)
+            assertTrue(tokens.beginRenewal(revoking), mode)
+
+            suspend fun outcome() {
+                if (outcome == Outcome.FAILED || outcome == Outcome.FAILED_RENEWAL_LOST) {
+                    if (outcome == Outcome.FAILED) {
+                        assertTrue(tokens.keepRotatedTokens(revoking.copy(accessToken = "a1-new", refreshToken = "r1-new")), mode)
+                    }
+                    assertTrue(tokens.handOverAfterRevocation(twitch, revoking.signInId), mode)
+                } else if (confirmed) {
+                    val renewed = revoking.copy(accessToken = "a1-new", refreshToken = "r1-new")
+                    assertTrue(tokens.keepRotatedTokens(renewed), mode)
+                    assertEquals(renewed, tokens.tokensToRevoke(twitch, revoking.signInId), mode)
+                    val removed = if (tokens.stateOf(twitch).active == revoking.signInId) {
+                        tokens.removeIfSameSignIn(twitch, revoking.signInId)
+                    } else {
+                        tokens.forgetRevokedPending(twitch, revoking.signInId)
+                    }
+                    assertTrue(removed, mode)
+                } else {
+                    assertTrue(tokens.markRevocationUnconfirmed(twitch, revoking.signInId), mode)
+                }
+                // As Disconnect does once the revocation is over, whatever its outcome.
+                tokens.revocationEnded(revoking.signInId)
+            }
+
+            if (signInFirst) {
+                assertTrue(tokens.saveNewSignIn(again), mode)
+                val kept = tokens.stateOf(twitch).record(revoking.signInId)
+                assertEquals(SignInStatus.PENDING_REMOVAL, kept?.status, mode)
+                assertEquals(revoking, kept?.account, mode)
+                assertEquals(revoking, tokenManager(disk.restarted()).pendingTokensToRevoke(twitch, revoking.signInId), mode)
+                outcome()
+            } else {
+                outcome()
+                assertTrue(tokens.saveNewSignIn(again), mode)
+            }
+
+            for (app in listOf(tokens, tokenManager(disk.restarted()), tokenManager(disk.restarted()))) {
+                assertEquals(again, app.getAccount(twitch), mode)
+                if (earlierBeside) assertEquals(other, app.tokensToRevoke(twitch, other.signInId), mode)
+                if (outcome == Outcome.FAILED || confirmed) {
+                    assertNull(app.tokensToRevoke(twitch, revoking.signInId), mode)
+                    assertTrue(app.unconfirmedRevocations.value.isEmpty(), mode)
+                } else if (outcome == Outcome.FAILED_RENEWAL_LOST) {
+                    assertEquals(SignInStatus.PENDING_REMOVAL, app.stateOf(twitch).record(revoking.signInId)?.status, mode)
+                    assertTrue(app.renewalUnconfirmed(twitch, revoking.signInId), mode)
+                    assertTrue(app.unconfirmedRevocations.value.isEmpty(), mode)
+                } else if (signInFirst) {
+                    // Landed while it was in flight: the warning stays with its own sign-in.
+                    assertEquals(
+                        mapOf(twitch to listOf(UnconfirmedRevocation(twitch, revoking.signInId, "streamer"))),
+                        app.unconfirmedRevocations.value,
+                        mode,
+                    )
+                    assertTrue(app.revocationUnconfirmed(twitch, revoking.signInId), mode)
+                    assertFalse(app.revocationUnconfirmed(twitch, again.signInId), mode)
+                    assertFalse(app.forgetRevokedPending(twitch, revoking.signInId), mode)
+                } else {
+                    // Landed after it was recorded: handed over, and the warning goes with it.
+                    assertNull(app.tokensToRevoke(twitch, revoking.signInId), mode)
+                    assertEquals(
+                        mapOf(twitch to listOf(UnconfirmedRevocation(twitch, again.signInId, "streamer"))),
+                        app.unconfirmedRevocations.value,
+                        mode,
+                    )
+                }
+            }
+        }
+
+        // Without a revocation in flight, a same-channel sign-in still takes the earlier one over.
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val first = ProviderAccount(twitch, "a1", "r1", 1L, "streamer", "c1")
+        val second = ProviderAccount(twitch, "a2", "r2", 1L, "streamer", "c1")
+        assertTrue(tokens.saveNewSignIn(first))
+        assertTrue(tokens.saveNewSignIn(second))
+        assertNull(tokens.tokensToRevoke(twitch, first.signInId))
+        assertEquals(listOf(second.signInId), tokenManager(disk.restarted()).stateOf(twitch).signIns.map { it.signInId })
+    }
+
+    private enum class Outcome { UNCONFIRMED, CONFIRMED, FAILED, FAILED_RENEWAL_LOST }
 
     /**
      * Review thread 5074887484 (CodeRabbit, 2026-12-29): a Connect registered on another thread

@@ -67,6 +67,7 @@ import com.ogh.shared.ui.navigation.Screen
 import com.ogh.shared.ui.theme.OghTheme
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.UnconfirmedRevocation
 import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.StreamState
@@ -865,11 +866,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** The user confirmed removing Ogh in the provider's settings after an unconfirmed revocation. */
-    private fun acknowledgeUnconfirmedRevocation(provider: StreamingProvider) {
+    /**
+     * The user confirmed removing Ogh from the account [revocation] names, in the provider's
+     * settings, after its revocation could not be confirmed; only that sign-in's warning clears.
+     */
+    private fun acknowledgeUnconfirmedRevocation(revocation: UnconfirmedRevocation) {
         val tokens = tokenManager
         lifecycleScope.launch {
-            if (!tokens.acknowledgeUnconfirmedRevocations(provider)) {
+            if (!tokens.acknowledgeUnconfirmedRevocation(revocation.provider, revocation.signInId)) {
                 Toast.makeText(this@MainActivity, "Secure account storage is unavailable", Toast.LENGTH_LONG).show()
             }
         }
@@ -1244,7 +1248,8 @@ internal suspend fun requestTwitchDeviceCode(
  * Polls up to [attempts] times, [pollMs] apart, for the capture service, and runs [start] once it
  * is ready. Returns false when it never became ready. When the wait is cancelled, such as when
  * the Activity is destroyed, preparation returns to idle with no error so Go Live is offered
- * again, and the cancellation is rethrown.
+ * again, and the cancellation is rethrown. Needed for #37: restored destinations are used at Go
+ * Live, so a cut-short preparation must return to idle and stop the service it started.
  */
 internal suspend fun startWhenServiceReady(
     viewModel: StreamViewModel,
@@ -1348,9 +1353,20 @@ internal fun startProviderDisconnect(
     )
 }
 
-internal const val TWITCH_REVOCATION_UNCONFIRMED_MESSAGE =
-    "Twitch could not confirm that Ogh's access was removed. Remove Ogh under Connections in your " +
-        "Twitch settings, then confirm it on the Platforms screen."
+/** What Disconnect reports while the revocation of [account]'s sign-in is not confirmed. */
+internal fun revocationUnconfirmedMessage(account: ProviderAccount): String =
+    UnconfirmedRevocation.of(account).instruction + " Then confirm it on the Platforms screen."
+
+/**
+ * What Disconnect reports when the revocation of [account]'s sign-in is not confirmed and that
+ * could not be stored, so the warning may not be shown again.
+ */
+internal fun revocationUnconfirmedNotSavedMessage(account: ProviderAccount): String {
+    val revocation = UnconfirmedRevocation.of(account)
+    return "${account.provider.displayName} could not confirm that Ogh's access to ${revocation.accountLabel} was " +
+        "removed, and Ogh could not save this warning. Remove Ogh under Connections in the " +
+        "${account.provider.displayName} settings of ${revocation.accountLabel} now."
+}
 
 /**
  * Revokes what the sign-in [signInId] of [provider] left in [tokens]; with [pendingOnly], only
@@ -1359,8 +1375,11 @@ internal const val TWITCH_REVOCATION_UNCONFIRMED_MESSAGE =
  * well. Throws [RevocationNotFinishedException] with a message for the user when the stored state
  * cannot be read or Twitch could not confirm the revocation. The latter is stored
  * ([TokenManager.markRevocationUnconfirmed]) and shown until the user acknowledges it; until then
- * every Disconnect of that sign-in throws the same, without revoking or removing anything. Once its
- * revocation starts, the sign-in is never stored again as an account ([TokenManager.retireSignIn]).
+ * every Disconnect of that sign-in throws the same, without revoking or removing anything. When it
+ * cannot be stored, this fails closed: it throws a message that says so, and removes nothing. Once
+ * its revocation starts, the sign-in is never stored again as an account, and a new sign-in of its
+ * channel leaves its record until the outcome is recorded ([TokenManager.retireSignIn]); a
+ * revocation that fails then hands it over ([TokenManager.handOverAfterRevocation]).
  */
 private suspend fun revokeSignIn(
     tokens: TokenManager,
@@ -1379,8 +1398,8 @@ private suspend fun revokeSignIn(
             "Read the stored ${provider.displayName} sign-ins again. Disconnect what is left.",
         )
     }
-    if (tokens.revocationUnconfirmed(provider, signInId)) {
-        throw RevocationNotFinishedException(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE)
+    tokens.tokensToRevoke(provider, signInId)?.takeIf { tokens.revocationUnconfirmed(provider, signInId) }?.let { marked ->
+        throw RevocationNotFinishedException(revocationUnconfirmedMessage(marked))
     }
     val toRevoke = if (pendingOnly) {
         tokens.pendingTokensToRevoke(provider, signInId)
@@ -1388,17 +1407,29 @@ private suspend fun revokeSignIn(
         tokens.tokensToRevoke(provider, signInId)
     } ?: return true
     tokens.retireSignIn(signInId)
-    val revoked = try {
-        revokeAccess(toRevoke)
-    } catch (_: TwitchRevocationUnconfirmedException) {
-        // Stored before it is shown; should that fail, the renewal mark stays, so the next
-        // Disconnect fails closed the same way.
-        tokens.markRevocationUnconfirmed(provider, signInId)
-        throw RevocationNotFinishedException(TWITCH_REVOCATION_UNCONFIRMED_MESSAGE)
+    try {
+        val revoked = try {
+            revokeAccess(toRevoke)
+        } catch (_: TwitchRevocationUnconfirmedException) {
+            // Stored before it is shown. Should that fail, nothing is removed and the user is told
+            // that the warning could not be saved; the renewal mark, when it was stored, stays, so
+            // the next Disconnect fails closed the same way.
+            if (!tokens.markRevocationUnconfirmed(provider, signInId)) {
+                throw RevocationNotFinishedException(revocationUnconfirmedNotSavedMessage(toRevoke))
+            }
+            throw RevocationNotFinishedException(revocationUnconfirmedMessage(toRevoke))
+        }
+        if (!revoked) {
+            // A same-channel sign-in that landed meanwhile takes it over, as it would have
+            // without a revocation in flight.
+            tokens.handOverAfterRevocation(provider, signInId)
+            return false
+        }
+        tokens.forgetRevokedPending(provider, signInId)
+        return true
+    } finally {
+        tokens.revocationEnded(signInId)
     }
-    if (!revoked) return false
-    tokens.forgetRevokedPending(provider, signInId)
-    return true
 }
 
 /**

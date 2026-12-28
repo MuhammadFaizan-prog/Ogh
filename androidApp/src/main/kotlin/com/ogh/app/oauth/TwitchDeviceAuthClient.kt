@@ -53,6 +53,9 @@ class TwitchDeviceAuthClient(
     /**
      * Revokes the Twitch grant of [account] before its local copy is removed.
      *
+     * Needed for #37: Disconnect clears the saved switch only once access is really removed, so
+     * this must tell a removed grant apart from one it could not confirm.
+     *
      * Twitch answers 400 "Invalid token" for an access token it no longer accepts, such as an
      * expired one or one revoked by an earlier attempt. Its refresh token can still be live, so it
      * is exchanged and the new access token revoked; when Twitch rejects the refresh token too, no

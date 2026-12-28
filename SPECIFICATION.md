@@ -217,7 +217,14 @@ each operation touches only the sign-in it captured when it started:
   removal holding its tokens, shown as "Removal not finished". Every earlier
   sign-in of the same channel, the account or a pending removal, is handed over
   and removed without revocation, since they belong to one grant and revoking an
-  earlier one could end it for the new one.
+  earlier one could end it for the new one. The exception is a same-channel
+  sign-in whose revocation is in flight: one whose revocation started in this
+  process, or whose Twitch refresh token a revocation began exchanging (that mark
+  is stored, so it holds after a restart). It stays a pending removal until the
+  outcome of that revocation is recorded, so an unconfirmed revocation is always
+  stored for it, and renewed tokens of it are kept and revoked. A revocation that
+  ends without removing it or marking it unconfirmed hands it over then, unless an
+  exchange of its refresh token may have lost renewed tokens.
 - Disconnect chooses what to remove when it is pressed, from what is stored then:
   the oldest pending removal while there is one, which leaves the account, its
   destination and its switch alone and does not hold up Go Live, otherwise the
@@ -238,13 +245,20 @@ each operation touches only the sign-in it captured when it started:
   access token. When Twitch rejects the refresh token too, the sign-in counts as
   revoked, unless an earlier exchange's renewed tokens were never stored. Then
   the revocation cannot be confirmed. Ogh stores that in the sign-in's state
-  before telling the user, and Platforms shows "Revocation not confirmed. Remove
-  Ogh under Connections in your Twitch settings." with an "I removed it" action.
-  The warning stays, also after a restart, until the user acknowledges it. Until
-  then, Disconnect of that sign-in reports it again without calling Twitch, and it
-  never reports success or removes the sign-in. After acknowledgement, the next
-  Disconnect finishes. A new sign-in of the same channel takes the warning over
-  with the account.
+  before telling the user. If that cannot be stored, Disconnect fails closed: it
+  removes nothing and says the warning could not be saved, and the exchange mark,
+  when stored, makes the next Disconnect fail closed the same way. Platforms shows
+  one warning per such sign-in, naming its own account (which can be an earlier
+  sign-in beside another connected account): "Twitch could not confirm that
+  Ogh's access to <account> was removed. Remove Ogh under Connections in the
+  Twitch settings of <account>." with an "I removed Ogh from <account>" action.
+  Each warning stays, also after a restart, until the user acknowledges that one;
+  acknowledging it clears only that sign-in's mark. Until then, Disconnect of that
+  sign-in reports it again without calling Twitch, and it never reports success or
+  removes the sign-in. After acknowledgement, the next Disconnect finishes. A new
+  sign-in of the same channel takes the warning over with the account, unless the
+  revocation of the marked sign-in started in this process, which keeps it as a
+  pending removal with its own warning.
 - Go Live uses only the sign-in each enabled provider destination showed when
   preparation began, and checks again when capture is handed the endpoints those
   sign-ins produced; a sign-in that replaced one fails the whole preparation and
@@ -267,8 +281,8 @@ removal, retryable, in the same process and after restart.
 | Set a switch | Switch unchanged, error shown | Same | Previous switch | New switch | Previous switch |
 | Record a Twitch exchange | Exchange not started; Disconnect fails, retryable | Same | Nothing exchanged | Mark kept until renewed tokens are stored | Nothing exchanged |
 | Store renewed Twitch tokens | Not revoked; Disconnect fails; the mark stays, so the next attempt fails closed | Same | Accepted limit: the renewed tokens are lost (Twitch expires them); the mark makes the next attempt fail closed | Retry revokes the renewed tokens | Same as process death |
-| Store an unconfirmed revocation | The exchange mark stays, so the next Disconnect fails closed the same way; the message is shown | Same | The exchange mark is on disk; the next Disconnect fails closed | Warning shown after restart until acknowledged; Disconnect never finishes before | Same as write fails |
-| Acknowledge the warning | Warning kept; storage error shown | Same | Warning kept | Next Disconnect can finish | Warning kept |
+| Store an unconfirmed revocation | Nothing removed; the message says the warning could not be saved; the exchange mark stays, so the next Disconnect fails closed the same way | Same | The exchange mark is on disk; the next Disconnect fails closed | Warning shown after restart until acknowledged; Disconnect never finishes before | Same as write fails |
+| Acknowledge one warning | Warning kept; storage error shown | Same | Warning kept | Next Disconnect of that sign-in can finish; other warnings stay | Warning kept |
 | Remove after revocation | Sign-in, destination and switch kept; Disconnect fails, retryable | Same | Previous state; the retry revokes again | Removed | Not removed; retryable |
 | Write back after a failed write fails | Value in memory is the previous one, so the stored state stays the previous one | The state safe either way is published (no account unless both agree, every sign-in of either kept as a pending removal, every exchange mark and unconfirmed revocation of either kept, the switch off) and written with the next commit | Disk has the previous state | — | — |
 

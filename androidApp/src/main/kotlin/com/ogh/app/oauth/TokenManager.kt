@@ -6,6 +6,7 @@ import com.ogh.app.data.ProviderChoice
 import com.ogh.app.data.ProviderDestinationSettings
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.UnconfirmedRevocation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,6 +86,12 @@ class TokenManager internal constructor(
     private val retired = mutableSetOf<String>()
 
     /**
+     * Sign-ins whose revocation is in flight ([retireSignIn] until [revocationEnded]): a new
+     * sign-in of their channel leaves their record until the outcome is recorded.
+     */
+    private val revoking = mutableSetOf<String>()
+
+    /**
      * Runs in each transition after its change is reduced and checked, before its final check and
      * commit, with the lock held. Lets tests act inside that window.
      */
@@ -117,14 +124,17 @@ class TokenManager internal constructor(
 
     private val _pendingRemovals = MutableStateFlow<Map<StreamingProvider, List<PendingRemoval>>>(emptyMap())
 
-    private val _unconfirmedRevocations = MutableStateFlow<Set<StreamingProvider>>(emptySet())
+    private val _unconfirmedRevocations =
+        MutableStateFlow<Map<StreamingProvider, List<UnconfirmedRevocation>>>(emptyMap())
 
     /**
-     * Providers with a sign-in whose revocation the provider could not confirm. Stored, so it is
-     * shown again after a restart, until the user acknowledges it
-     * ([acknowledgeUnconfirmedRevocations]); until then no Disconnect of that sign-in finishes.
+     * For each provider, every sign-in whose revocation the provider could not confirm, oldest
+     * first, each named by its own account; a provider without any is absent. Stored, so each is
+     * shown again after a restart, until the user acknowledges that one
+     * ([acknowledgeUnconfirmedRevocation]); until then no Disconnect of that sign-in finishes.
      */
-    val unconfirmedRevocations: StateFlow<Set<StreamingProvider>> = _unconfirmedRevocations.asStateFlow()
+    val unconfirmedRevocations: StateFlow<Map<StreamingProvider, List<UnconfirmedRevocation>>> =
+        _unconfirmedRevocations.asStateFlow()
 
     /**
      * For each provider, the sign-ins whose removal is not finished (see [PendingRemoval]),
@@ -159,22 +169,49 @@ class TokenManager internal constructor(
      * register an attempt ([withTransitionsOrdered]): a Connect registered before that check
      * supersedes the sign-in, and one pressed later waits until the commit ends and is ordered
      * after it. The account it replaces becomes a pending removal holding its tokens. A sign-in
-     * already stored, or whose revocation started ([retireSignIn]), is not stored again. Returns
+     * of the same channel whose revocation started ([retireSignIn]) stays a pending removal until
+     * that revocation's outcome is recorded (see [ProviderEvent.SignedIn]). A sign-in
+     * already stored, or whose revocation started, is not stored again. Returns
      * false when it was superseded or could not be stored, which leaves the stored state as it was.
      */
     suspend fun saveNewSignIn(account: ProviderAccount, isCurrent: () -> Boolean = { true }): Boolean =
         transition(
             account.provider,
             finalCheck = { isCurrent() && account.signInId !in retired },
-        ) { state -> reduce(state, ProviderEvent.SignedIn(account)) } &&
+        ) { state -> reduce(state, ProviderEvent.SignedIn(account, revoking = revoking.toSet())) } &&
             stateOf(account.provider).active == account.signInId
 
     /**
      * Records that a revocation of the sign-in [signInId] starts, so it is never stored again as
-     * an account in this process, even after its record is removed.
+     * an account in this process, even after its record is removed, and a new sign-in of its
+     * channel does not take its record over while its outcome is not recorded.
      */
     fun retireSignIn(signInId: String) {
-        synchronized(lock) { retired += signInId }
+        synchronized(lock) {
+            retired += signInId
+            revoking += signInId
+        }
+    }
+
+    /**
+     * The revocation of the sign-in [signInId] ended, whatever its outcome; it is no longer in
+     * flight. Its outcome is recorded first: removal, an unconfirmed mark, or, when it ended
+     * without either, [handOverAfterRevocation].
+     */
+    fun revocationEnded(signInId: String) {
+        synchronized(lock) { revoking -= signInId }
+    }
+
+    /**
+     * The revocation of the pending removal [signInId] ended without removing it. When a newer
+     * sign-in of its channel took the account over while it was in flight, it is handed over to
+     * that sign-in now (see [ProviderEvent.RevocationEnded]), so a later Disconnect never revokes
+     * the grant they share. Returns false when that could not be stored, which leaves it a pending
+     * removal.
+     */
+    suspend fun handOverAfterRevocation(provider: StreamingProvider, signInId: String): Boolean {
+        revocationEnded(signInId)
+        return transition(provider) { reduce(it, ProviderEvent.RevocationEnded(signInId)) }
     }
 
     /**
@@ -223,8 +260,9 @@ class TokenManager internal constructor(
     /**
      * Stores that the provider could not confirm the revocation of the sign-in [signInId] after
      * its renewed tokens were lost. The mark [beginRenewal] left is replaced by it, and it stays,
-     * also across restarts, until [acknowledgeUnconfirmedRevocations]. Returns false when it could
-     * not be stored; the renewal mark then stays, so the next Disconnect fails closed again.
+     * also across restarts, until [acknowledgeUnconfirmedRevocation]. Returns false when it could
+     * not be stored; the caller must then fail closed. A sign-in whose revocation is in flight is
+     * never taken over by a new sign-in of its channel, so its record is there to mark.
      */
     suspend fun markRevocationUnconfirmed(provider: StreamingProvider, signInId: String): Boolean =
         transition(provider) { state ->
@@ -236,13 +274,18 @@ class TokenManager internal constructor(
         stateOf(provider).record(signInId)?.revocationUnconfirmed == true
 
     /**
-     * The user acknowledged the warning that a revocation of [provider] could not be confirmed:
-     * clears every such mark of it, so the next Disconnect can finish. Returns false when that
-     * could not be stored, which keeps the warning.
+     * The user acknowledged the warning that the revocation of the sign-in [signInId] could not be
+     * confirmed: clears that sign-in's mark only, so the next Disconnect of it can finish. Marks of
+     * other sign-ins of [provider] stay. Returns false when that could not be stored, which keeps
+     * the warning; true when it is cleared, also when it already was.
      */
-    suspend fun acknowledgeUnconfirmedRevocations(provider: StreamingProvider): Boolean =
+    suspend fun acknowledgeUnconfirmedRevocation(provider: StreamingProvider, signInId: String): Boolean =
         transition(provider) { state ->
-            state.unconfirmedRevocations.fold(state) { s, r -> reduce(s, ProviderEvent.RevocationAcknowledged(r.signInId)) }
+            if (state.record(signInId)?.revocationUnconfirmed != true) {
+                state
+            } else {
+                reduce(state, ProviderEvent.RevocationAcknowledged(signInId))
+            }
         }
 
     /**
@@ -421,8 +464,12 @@ class TokenManager internal constructor(
             entries.takeIf { it.isNotEmpty() }?.let { p to it }
         }.toMap()
         _unconfirmedRevocations.value = StreamingProvider.entries
-            .filter { p -> p !in unreadable && all.getValue(p).unconfirmedRevocations.isNotEmpty() }
-            .toSet()
+            .filter { p -> p !in unreadable }
+            .mapNotNull { p ->
+                all.getValue(p).unconfirmedRevocations.map { UnconfirmedRevocation.of(it.account) }
+                    .takeIf { it.isNotEmpty() }?.let { p to it }
+            }
+            .toMap()
     }
 
     /**

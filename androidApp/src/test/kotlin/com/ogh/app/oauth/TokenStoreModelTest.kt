@@ -30,7 +30,10 @@ import kotlin.test.fail
  * 5. A switch is only ever bound to the account's sign-in.
  * 6. A restart from what is on disk publishes the same state.
  *
- * and that finishing a Disconnect touches only the sign-in it captured when it was pressed; that a
+ * and that finishing a Disconnect touches only the sign-in it captured when it was pressed, whose
+ * record stays, also when a sign-in of its channel lands while it is in flight, until its outcome
+ * is recorded; that the warning of an unconfirmed revocation is acknowledged one sign-in at a
+ * time; that a
  * Connect never registers inside a transition, so a stored sign-in's attempt was current when its
  * commit ended; that a sign-in whose refresh token was exchanged and whose renewed tokens were never
  * stored fails closed until they are, and an unconfirmed revocation stays stored, across restarts
@@ -52,7 +55,13 @@ class TokenStoreModelTest {
         for (seed in REGRESSION_SEEDS) runSeed(seed, STEPS)
     }
 
-    private class Removal(val provider: StreamingProvider, val target: RemovalTarget, val revokes: Boolean)
+    private class Removal(
+        val provider: StreamingProvider,
+        val target: RemovalTarget,
+        val revokes: Boolean,
+        /** The revocation already began exchanging the refresh token when other steps interleave. */
+        val began: Boolean,
+    )
 
     private suspend fun TestScope.runSeed(seed: Long, steps: Int) {
         val random = Random(seed)
@@ -77,6 +86,8 @@ class TokenStoreModelTest {
         val failClosed = mutableSetOf<String>()
         /** Sign-ins whose unconfirmed revocation was stored and not acknowledged. */
         val marked = mutableSetOf<String>()
+        /** Sign-ins whose revocation is in flight ([TokenManager.retireSignIn] until it ends). */
+        val revoking = mutableSetOf<String>()
         var unreadableSteps = 0
         var counter = 0
         val trace = mutableListOf<String>()
@@ -172,8 +183,12 @@ class TokenStoreModelTest {
                     }
                     if (saved) {
                         // A same-channel account is handed over to the new sign-in, with its
-                        // unconfirmed revocation.
-                        val handedOver = stored.filter { sameChannel != null && it.account.channelId == sameChannel.channelId }
+                        // unconfirmed revocation, unless its revocation is in flight: started in
+                        // this process, or its refresh token was being exchanged.
+                        val handedOver = stored.filter {
+                            sameChannel != null && isSameChannel(it.account, signIn) &&
+                                !it.renewalStarted && it.signInId !in revoking
+                        }
                         removed += handedOver.map { it.signInId }
                         if (handedOver.any { marked.remove(it.signInId) }) marked += signIn.signInId
                         handedOver.forEach { failClosed -= it.signInId }
@@ -207,8 +222,15 @@ class TokenStoreModelTest {
                     // Disconnect pressed: the sign-in to remove is captured now.
                     val target = removalTarget(tokens.stateOf(provider))
                     if (target != null && inFlight.none { it.provider == provider }) {
-                        inFlight += Removal(provider, target, revokes = random.nextInt(4) != 0)
-                        trace += "$step disconnect ${provider.name} ${target.signInId} earlier=${target.earlier}"
+                        // The revocation starts now, and sometimes already exchanges the Twitch
+                        // refresh token, so sign-ins of its channel can land while it is in flight.
+                        tokens.retireSignIn(target.signInId)
+                        revoking += target.signInId
+                        val began = provider == StreamingProvider.TWITCH && random.nextInt(3) == 0 &&
+                            tokens.beginRenewal(target.tokens)
+                        if (began) failClosed += target.signInId
+                        inFlight += Removal(provider, target, revokes = random.nextInt(4) != 0, began = began)
+                        trace += "$step disconnect ${provider.name} ${target.signInId} earlier=${target.earlier} began=$began"
                     }
                 }
                 in 60..79 -> {
@@ -219,22 +241,34 @@ class TokenStoreModelTest {
                         val id = removal.target.signInId
                         val stateBefore = tokens.stateOf(provider)
                         var revoked = removal.revokes
-                        if (provider == StreamingProvider.TWITCH && random.nextBoolean()) {
+                        var unconfirmed = false
+                        // A refresh of the account stored meanwhile consumed the refresh token the
+                        // exchange would use, and left nothing renewed to lose.
+                        val stillExchanging = removal.began && tokens.stateOf(provider).record(id)?.renewalStarted == true
+                        if (stillExchanging || (!removal.began && provider == StreamingProvider.TWITCH && random.nextBoolean())) {
                             // The access token was rejected: the refresh token is exchanged first.
-                            injectFailure()
-                            val began = tokens.beginRenewal(removal.target.tokens)
-                            clearFailures()
+                            val began = removal.began || run {
+                                injectFailure()
+                                tokens.beginRenewal(removal.target.tokens).also { clearFailures() }
+                            }
                             if (!began) {
                                 revoked = false
                             } else if (random.nextInt(3) == 0) {
                                 // The exchange's renewed tokens are lost, as by process death,
                                 // and Twitch rejects the refresh token: not confirmed.
                                 failClosed += id
-                                injectFailure()
+                                val failing = random.nextBoolean()
+                                if (failing) injectFailure()
                                 val stored = tokens.markRevocationUnconfirmed(provider, id)
                                 clearFailures()
+                                // Its record is always there to mark, also when a sign-in of its
+                                // channel landed while it was in flight.
+                                if (!failing && "provider_state_${provider.name}" !in disk.unreadable) {
+                                    check(stored) { "unconfirmed revocation of $id could not be marked" }
+                                }
                                 if (stored) marked += id
                                 revoked = false
+                                unconfirmed = true
                                 trace += "$step ${provider.name} $id revocation unconfirmed, stored=$stored"
                             } else {
                                 failClosed += id
@@ -257,6 +291,26 @@ class TokenStoreModelTest {
                             }
                         }
                         val done = if (!revoked) {
+                            if (!unconfirmed) {
+                                // Ended without removing it: a same-channel sign-in that took the
+                                // account over meanwhile takes it over now, unless renewed tokens
+                                // of it may be lost.
+                                val now = tokens.stateOf(provider)
+                                val record = now.record(id)
+                                val account = now.account
+                                val expected = record != null && record.status == SignInStatus.PENDING_REMOVAL &&
+                                    !record.renewalStarted && !record.revocationUnconfirmed &&
+                                    account != null && isSameChannel(record.account, account)
+                                injectFailure()
+                                val handed = tokens.handOverAfterRevocation(provider, id)
+                                clearFailures()
+                                val gone = tokens.stateOf(provider).record(id) == null
+                                if (handed && !tokens.hasUncertainState) {
+                                    check(gone == expected) { "revocation of $id ended: handed over $gone, expected $expected" }
+                                }
+                                if (gone && record != null) removed += id
+                                trace += "$step ${provider.name} $id revocation ended, handed over=$gone"
+                            }
                             false
                         } else {
                             injectFailure()
@@ -268,6 +322,8 @@ class TokenStoreModelTest {
                             clearFailures()
                             result
                         }
+                        tokens.revocationEnded(id)
+                        revoking -= id
                         trace += "$step finish removal ${provider.name} $id revoked=$revoked done=$done"
                         check(!done || id !in marked) { "unconfirmed revocation of $id removed before acknowledged" }
                         if (done) {
@@ -290,21 +346,24 @@ class TokenStoreModelTest {
                 }
                 in 80..83 -> {
                     // The user acknowledges the warning about an unconfirmed revocation.
-                    val acknowledging = tokens.stateOf(provider).unconfirmedRevocations.map { it.signInId }
-                    if (acknowledging.isNotEmpty()) {
+                    // Only that sign-in's warning clears; the others stay (checked below).
+                    val unconfirmed = tokens.stateOf(provider).unconfirmedRevocations.map { it.signInId }
+                    if (unconfirmed.isNotEmpty()) {
+                        val acknowledging = unconfirmed[random.nextInt(unconfirmed.size)]
                         injectFailure()
-                        val done = tokens.acknowledgeUnconfirmedRevocations(provider)
+                        val done = tokens.acknowledgeUnconfirmedRevocation(provider, acknowledging)
                         clearFailures()
-                        trace += "$step acknowledge ${provider.name} $acknowledging done=$done"
+                        trace += "$step acknowledge ${provider.name} $acknowledging of $unconfirmed done=$done"
                         if (done) {
-                            marked -= acknowledging.toSet()
-                            failClosed -= acknowledging.toSet()
+                            marked -= acknowledging
+                            failClosed -= acknowledging
                         }
                     }
                 }
                 in 84..89 -> {
                     trace += "$step restart"
                     inFlight.clear()
+                    revoking.clear()
                     if (tokens.hasUncertainState) {
                         // Either state may be on disk; the account can only have become unknown.
                         mayHaveLostAccount += StreamingProvider.entries
@@ -377,6 +436,15 @@ class TokenStoreModelTest {
                     check((p in tokens.unconfirmedRevocations.value) == state.unconfirmedRevocations.isNotEmpty()) {
                         "${p.name} published unconfirmed revocations differ from its state"
                     }
+                }
+            }
+            // A sign-in whose revocation is in flight keeps its record until its outcome is
+            // recorded, whatever lands meanwhile.
+            for (removal in inFlight) {
+                val p = removal.provider
+                if ("provider_state_${p.name}" in disk.unreadable) continue
+                check(tokens.stateOf(p).record(removal.target.signInId) != null) {
+                    "${removal.target.signInId} of ${p.name} dropped while its revocation was in flight"
                 }
             }
             // 3
