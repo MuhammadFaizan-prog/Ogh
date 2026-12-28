@@ -388,6 +388,10 @@ class StreamViewModel(
     fun beginProviderSignIn(provider: StreamingProvider): String =
         UUID.randomUUID().toString().also { signInAttempts[provider] = it }
 
+    /** Whether [attemptId] is still the current sign-in attempt of [provider]. */
+    fun isCurrentSignIn(provider: StreamingProvider, attemptId: String): Boolean =
+        signInAttempts[provider] == attemptId
+
     private suspend fun finishSignIn(
         provider: StreamingProvider,
         isCurrent: () -> Boolean,

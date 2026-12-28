@@ -31,6 +31,7 @@ class TokenManager internal constructor(
     companion object {
         private const val TAG = "TokenManager"
         private const val LEGACY_SIGN_IN_ID = "legacy"
+        private const val STAGED_PREFIX = "staged_"
 
         @Volatile
         private var instance: TokenManager? = null
@@ -72,24 +73,23 @@ class TokenManager internal constructor(
 
     /**
      * Stores a new sign-in, replacing any earlier account of its provider, while [isCurrent]
-     * holds. It is checked again once the record is on disk, before the account is published, so
-     * a sign-in superseded during the write is put back to the earlier account and returns false.
+     * holds. The record is first written as a staged copy, which is never loaded as an account,
+     * and becomes the account only through one commit made after [isCurrent] is checked again,
+     * so a sign-in superseded during the write never becomes the account, also when the process
+     * dies or storage fails before its staged copy is removed (see [loadAll]). Returns false
+     * when it was superseded or could not be stored.
      */
     suspend fun saveNewSignIn(account: ProviderAccount, isCurrent: () -> Boolean = { true }): Boolean =
         write { store ->
             if (!isCurrent()) return@write false
-            if (commitRecord(store, account.provider, recordOf(account)) != Commit.WRITTEN) return@write false
-            if (isCurrent()) return@write publish(account)
             val provider = account.provider
-            val earlier = _accounts.value[provider]
-            val putBack = earlier?.let(::recordOf) ?: accountKeys(provider).associateWith { null }
-            if (commitRecord(store, provider, putBack) != Commit.WRITTEN) {
-                // Its record may still be on disk and its tokens were never revoked.
-                _pendingRemovals.update {
-                    if (provider in it) it else it + (provider to PendingRemoval(account.signInId, account))
-                }
+            if (commitRecord(store, provider, stagedRecordOf(account)) != Commit.WRITTEN) return@write false
+            if (!isCurrent()) {
+                discardStaged(store, account)
+                return@write false
             }
-            false
+            commitRecord(store, provider, recordOf(account) + stagedKeys(provider).associateWith { null }) ==
+                Commit.WRITTEN && publish(account)
         }
 
     /**
@@ -98,6 +98,25 @@ class TokenManager internal constructor(
      */
     suspend fun replaceIfSameSignIn(updated: ProviderAccount): Boolean = write { store ->
         updated.isSameSignIn(_accounts.value[updated.provider]) && writeAccount(store, updated)
+    }
+
+    /**
+     * Keeps [rotated], tokens that a refresh made while revoking replaced its sign-in's old ones
+     * with, so a revocation that then fails can be retried with them: the stored account is
+     * updated, or the tokens held by a pending removal of the same sign-in, also on disk as a
+     * staged record. Returns whether they reached disk.
+     */
+    suspend fun keepRotatedTokens(rotated: ProviderAccount): Boolean = write { store ->
+        val provider = rotated.provider
+        val pending = _pendingRemovals.value[provider]
+        when {
+            rotated.isSameSignIn(_accounts.value[provider]) -> writeAccount(store, rotated)
+            pending?.accountToRevoke != null && pending.signInId == rotated.signInId -> {
+                _pendingRemovals.update { it + (provider to PendingRemoval(rotated.signInId, rotated)) }
+                commitValues(store, stagedRecordOf(rotated))
+            }
+            else -> false
+        }
     }
 
     /**
@@ -110,7 +129,7 @@ class TokenManager internal constructor(
         when {
             stored != null -> stored.signInId == signInId && removeStoredAccount(store, provider)
             _pendingRemovals.value[provider]?.signInId == signInId ->
-                commitRemoval(store, accountKeys(provider)).also { removed ->
+                commitRemoval(store, accountKeys(provider) + stagedKeys(provider)).also { removed ->
                     if (removed) _pendingRemovals.update { it - provider }
                 }
             // Nothing of this sign-in is stored, and no uncertain removal could have left it.
@@ -140,15 +159,37 @@ class TokenManager internal constructor(
 
     /** Called with [lock] held. */
     private fun writeAccount(store: TokenStorage, account: ProviderAccount): Boolean =
-        commitRecord(store, account.provider, recordOf(account)) == Commit.WRITTEN && publish(account)
+        commitRecord(store, account.provider, recordOf(account)) == Commit.WRITTEN &&
+            publish(account, newSignIn = false)
 
-    /** Called with [lock] held, once the record of [account] is on disk. */
-    private fun publish(account: ProviderAccount): Boolean {
+    /**
+     * Called with [lock] held, once the record of [account] is on disk. New tokens of the stored
+     * sign-in ([newSignIn] false) keep a pending removal of its provider, which can then only be
+     * an unfinished sign-in's staged record.
+     */
+    private fun publish(account: ProviderAccount, newSignIn: Boolean = true): Boolean {
         _accounts.update { it + (account.provider to account) }
         // A new sign-in replaces an unfinished removal of its provider like any earlier account.
-        _pendingRemovals.update { it - account.provider }
+        if (newSignIn) _pendingRemovals.update { it - account.provider }
         log.info("Account saved: ${account.provider.displayName}")
         return true
+    }
+
+    /**
+     * Removes the staged record of [account], a sign-in superseded before it became the account.
+     * Called with [lock] held. When that cannot be committed, the staged record may stay on disk;
+     * it is never loaded as an account, and stays a pending removal holding its tokens, which
+     * nobody revoked, until it is disconnected.
+     */
+    private fun discardStaged(store: TokenStorage, account: ProviderAccount) {
+        val provider = account.provider
+        val discarded = runCatching { commitValues(store, stagedKeys(provider).associateWith { null }) }
+            .onFailure { log.error("Failed to discard a superseded ${provider.displayName} sign-in", it) }
+            .getOrDefault(false)
+        if (discarded) return
+        _pendingRemovals.update {
+            if (provider in it) it else it + (provider to PendingRemoval(account.signInId, account))
+        }
     }
 
     /** Called with [lock] held, or during construction. */
@@ -183,12 +224,14 @@ class TokenManager internal constructor(
     ): Commit {
         if (commitValues(store, values)) return Commit.WRITTEN
         val published = _accounts.value[provider]
-        val restore = published?.let(::recordOf) ?: accountKeys(provider).associateWith { null }
+        // A failed staged write is undone with the rest; no staged record is kept on purpose.
+        val restore = (published?.let(::recordOf) ?: accountKeys(provider).associateWith { null }) +
+            stagedKeys(provider).associateWith { null }
         val restored = runCatching { commitValues(store, restore) }
             .onFailure { log.error("Failed to restore the ${provider.displayName} account", it) }
             .getOrDefault(false)
         if (restored) return Commit.ROLLED_BACK
-        val dropped = runCatching { commitRemoval(store, accountKeys(provider)) }
+        val dropped = runCatching { commitRemoval(store, accountKeys(provider) + stagedKeys(provider)) }
             .onFailure { log.error("Failed to remove the ${provider.displayName} account", it) }
             .getOrDefault(false)
         if (published != null) {
@@ -247,6 +290,12 @@ class TokenManager internal constructor(
         )
     }
 
+    /** A sign-in written before it is accepted; never loaded as an account (see [loadAll]). */
+    private fun stagedRecordOf(account: ProviderAccount): Map<String, String?> =
+        recordOf(account).mapKeys { (name, _) -> STAGED_PREFIX + name }
+
+    private fun stagedKeys(provider: StreamingProvider): List<String> = accountKeys(provider).map { STAGED_PREFIX + it }
+
     private fun accountKeys(provider: StreamingProvider): List<String> {
         val key = provider.name
         return listOf(
@@ -259,32 +308,50 @@ class TokenManager internal constructor(
         )
     }
 
+    /**
+     * Loads every stored account. A staged record left by a sign-in that never became the
+     * account, because it was superseded or the process died first, is never loaded as an
+     * account: it is a pending removal holding its tokens, so it can be revoked and removed.
+     */
     private fun loadAll() {
         val secureStorage = storage ?: return
         val loaded = mutableMapOf<StreamingProvider, ProviderAccount>()
+        val staged = mutableMapOf<StreamingProvider, PendingRemoval>()
         for (provider in StreamingProvider.entries) {
-            val key = provider.name
             runCatching {
-                val accessToken = secureStorage.read("${key}_access_token") ?: return@runCatching
-                loaded[provider] = ProviderAccount(
-                    provider = provider,
-                    accessToken = accessToken,
-                    refreshToken = secureStorage.read("${key}_refresh_token"),
-                    expiresAtMs = secureStorage.read("${key}_expires_at")?.toLongOrNull() ?: 0,
-                    userName = secureStorage.read("${key}_user_name").orEmpty(),
-                    channelId = secureStorage.read("${key}_channel_id").orEmpty(),
-                    // Accounts stored before sign-in IDs existed share one fixed ID; every new
-                    // sign-in gets a random one, so it never matches.
-                    signInId = secureStorage.read("${key}_sign_in_id") ?: LEGACY_SIGN_IN_ID,
-                )
+                readRecord(secureStorage, provider, provider.name)?.let { loaded[provider] = it }
             }.onFailure {
                 accountsLoadedSuccessfully = false
                 log.error("Failed to decrypt ${provider.displayName} account", it)
                 runCatching { removeStoredAccount(secureStorage, provider) }
             }
+            runCatching {
+                readRecord(secureStorage, provider, STAGED_PREFIX + provider.name)?.let {
+                    staged[provider] = PendingRemoval(it.signInId, it)
+                }
+            }.onFailure {
+                log.error("Failed to decrypt an unfinished ${provider.displayName} sign-in", it)
+                runCatching { commitRemoval(secureStorage, stagedKeys(provider)) }
+            }
         }
         _accounts.value = loaded
+        _pendingRemovals.value = staged
         log.info("Loaded ${loaded.size} connected accounts")
+    }
+
+    private fun readRecord(store: TokenStorage, provider: StreamingProvider, key: String): ProviderAccount? {
+        val accessToken = store.read("${key}_access_token") ?: return null
+        return ProviderAccount(
+            provider = provider,
+            accessToken = accessToken,
+            refreshToken = store.read("${key}_refresh_token"),
+            expiresAtMs = store.read("${key}_expires_at")?.toLongOrNull() ?: 0,
+            userName = store.read("${key}_user_name").orEmpty(),
+            channelId = store.read("${key}_channel_id").orEmpty(),
+            // Accounts stored before sign-in IDs existed share one fixed ID; every new
+            // sign-in gets a random one, so it never matches.
+            signInId = store.read("${key}_sign_in_id") ?: LEGACY_SIGN_IN_ID,
+        )
     }
 }
 

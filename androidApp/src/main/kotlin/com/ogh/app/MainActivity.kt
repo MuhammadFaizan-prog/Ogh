@@ -43,6 +43,7 @@ import com.ogh.app.oauth.OAuthConfig
 import com.ogh.app.oauth.OAuthManager
 import com.ogh.app.oauth.TokenManager
 import com.ogh.app.oauth.TwitchDeviceAuthClient
+import com.ogh.app.oauth.TwitchDeviceAuthorization
 import com.ogh.app.oauth.YouTubeApiClient
 import com.ogh.app.oauth.GoogleTokenRevoker
 import com.ogh.app.data.SecureDestinationStorage
@@ -831,25 +832,19 @@ class MainActivity : ComponentActivity() {
         val attempt = viewModel.beginProviderSignIn(StreamingProvider.TWITCH)
 
         lifecycleScope.launch {
-            val authorization = try {
-                withContext(Dispatchers.IO) {
-                    twitchAuthClient.requestDeviceAuthorization(clientId)
-                }.also { startActivity(Intent(Intent.ACTION_VIEW, it.verificationUri.toUri())) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Toast.makeText(
-                    this@MainActivity,
-                    e.message ?: "Twitch authentication failed",
-                    Toast.LENGTH_LONG,
-                ).show()
-                return@launch
-            }
-            Toast.makeText(
-                this@MainActivity,
-                "Approve code ${authorization.userCode} in Twitch",
-                Toast.LENGTH_LONG,
-            ).show()
+            val authorization = requestTwitchDeviceCode(
+                isCurrent = { viewModel.isCurrentSignIn(StreamingProvider.TWITCH, attempt) },
+                request = { withContext(Dispatchers.IO) { twitchAuthClient.requestDeviceAuthorization(clientId) } },
+                present = {
+                    startActivity(Intent(Intent.ACTION_VIEW, it.verificationUri.toUri()))
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Approve code ${it.userCode} in Twitch",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                },
+                reportFailure = { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() },
+            ) ?: return@launch
             // The user approves in the browser, which can recreate this Activity, so the view
             // model waits for the approval.
             val client = twitchAuthClient
@@ -868,8 +863,9 @@ class MainActivity : ComponentActivity() {
         val twitchClientId = OAuthConfig.getClientId(StreamingProvider.TWITCH, this)
         val googleRevoker = googleTokenRevoker
         val twitchClient = twitchAuthClient
-        startProviderDisconnect(viewModel, tokenManager, provider) { account ->
-            revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient)
+        val tokens = tokenManager
+        startProviderDisconnect(viewModel, tokens, provider) { account ->
+            revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient, tokens::keepRotatedTokens)
         }
     }
 
@@ -1080,13 +1076,13 @@ class MainActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
-            repeat(SERVICE_START_ATTEMPTS) {
-                if (ScreenCaptureService.instance != null) {
-                    viewModel.startPreparedStream(resultCode, data)
-                    return@launch
-                }
-                delay(SERVICE_START_POLL_MS)
-            }
+            val started = startWhenServiceReady(
+                viewModel,
+                serviceReady = { ScreenCaptureService.instance != null },
+                attempts = SERVICE_START_ATTEMPTS,
+                pollMs = SERVICE_START_POLL_MS,
+            ) { viewModel.startPreparedStream(resultCode, data) }
+            if (started) return@launch
             viewModel.preparationFailed("Failed to start streaming service")
             stopService(serviceIntent)
             Toast.makeText(this@MainActivity, "Failed to start streaming service", Toast.LENGTH_SHORT).show()
@@ -1219,6 +1215,54 @@ private suspend fun withYouTubeChannel(
 }
 
 /**
+ * Requests a Twitch device code for a Connect press and presents it ([present]: opens the
+ * verification page and shows the code) only while that press is still the current attempt
+ * ([isCurrent]), so a code from a superseded Connect, which could never complete, is never shown.
+ * A failure is reported only for the current attempt. Returns null when nothing was presented.
+ */
+internal suspend fun requestTwitchDeviceCode(
+    isCurrent: () -> Boolean,
+    request: suspend () -> TwitchDeviceAuthorization,
+    present: (TwitchDeviceAuthorization) -> Unit,
+    reportFailure: (String) -> Unit,
+): TwitchDeviceAuthorization? = try {
+    request().takeIf { isCurrent() }?.also(present)
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    if (isCurrent()) reportFailure(e.message ?: "Twitch authentication failed")
+    null
+}
+
+/**
+ * Polls up to [attempts] times, [pollMs] apart, for the capture service, and runs [start] once it
+ * is ready. Returns false when it never became ready. When the wait is cancelled, such as when
+ * the Activity is destroyed, preparation returns to idle with no error so Go Live is offered
+ * again, and the cancellation is rethrown.
+ */
+internal suspend fun startWhenServiceReady(
+    viewModel: StreamViewModel,
+    serviceReady: () -> Boolean,
+    attempts: Int,
+    pollMs: Long,
+    start: () -> Unit,
+): Boolean {
+    try {
+        repeat(attempts) {
+            if (serviceReady()) {
+                start()
+                return true
+            }
+            delay(pollMs)
+        }
+    } catch (e: CancellationException) {
+        viewModel.preparationInterrupted()
+        throw e
+    }
+    return false
+}
+
+/**
  * Disconnects [provider] in [viewModel]: the stored account, or a sign-in whose removal is still
  * pending in [tokens] (see [com.ogh.app.oauth.PendingRemoval]). [revokeAccess] revokes the stored
  * account, or the tokens a pending removal still holds; a pending removal whose sign-in was
@@ -1248,13 +1292,18 @@ private suspend fun revokeProviderAccess(
     twitchClientId: String?,
     googleRevoker: GoogleTokenRevoker,
     twitchClient: TwitchDeviceAuthClient,
+    keepRotated: suspend (ProviderAccount) -> Boolean,
 ): Boolean = try {
     withContext(Dispatchers.IO) {
         when (account.provider) {
             StreamingProvider.YOUTUBE ->
                 googleRevoker.revoke(account.refreshToken ?: account.accessToken)
             StreamingProvider.TWITCH ->
-                twitchClient.revokeAccount(twitchClientId ?: error("Configure the Twitch client ID"), account)
+                // A refresh made to revoke rotates Twitch's single-use tokens; they are saved first,
+                // so a retry after a failed revocation uses them.
+                twitchClient.revokeAccount(twitchClientId ?: error("Configure the Twitch client ID"), account) {
+                    keepRotated(it)
+                }
         }
     }
     true

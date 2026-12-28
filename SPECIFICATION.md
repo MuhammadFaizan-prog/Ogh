@@ -193,9 +193,13 @@ when Connect is pressed, and only the latest attempt of a provider completes: a
 later Connect or a disconnect supersedes an earlier pending attempt, whatever
 order their authorizations return in, which then neither saves its account nor
 revokes it after a failed lookup. A Connect pressed while an earlier sign-in is
-being written supersedes it too: the attempt is checked again once the record
-is on disk, before the account is used, and the earlier record is written back
-otherwise. A pending YouTube attempt is kept across
+being written supersedes it too: a new sign-in is first written as a staged
+record, which is never loaded as an account, and becomes the account only in
+one commit made after its attempt is checked again; a superseded one's staged
+record is removed. A staged record left by process death or a failed removal is
+loaded on restart as a pending removal: never usable, with Disconnect offered
+for it once no account of that provider is stored. A Twitch device code is
+opened and shown only while its Connect is the current attempt. A pending YouTube attempt is kept across
 activity recreation and adopted after process death unless a newer one began. A YouTube sign-in is
 stored only after its channel lookup succeeds, so a failed lookup leaves any
 earlier account untouched. Go Live uses only the sign-in each enabled provider
@@ -224,8 +228,10 @@ finishes, but the session keeps its destination list; the row is removed once
 the session ends. Successful disconnection removes the account and
 destination before clearing the switch. Google's `invalid_token` answer counts
 as revoked. When Twitch rejects the access token, Ogh renews it with the
-refresh token and revokes the new one; when Twitch rejects the refresh token
-too, the account counts as revoked. If cleanup fails, Ogh warns the user and retries on startup for
+refresh token and revokes the new one; Twitch refresh tokens are single-use,
+so the renewed tokens are saved for that sign-in before the revocation, and a
+retry after a failed revocation uses them. When Twitch rejects the refresh
+token too, the account counts as revoked. If cleanup fails, Ogh warns the user and retries on startup for
 confirmed disconnected accounts; a choice saved for a replaced sign-in is also
 removed on startup.
 
@@ -408,6 +414,8 @@ The start sequence is ordered:
 
 Cancellation or denial aborts preparation, clears short-lived provider
 endpoints, releases partial service resources, and returns an actionable status.
+When the activity goes away while provider endpoints are resolved or while it
+waits for the service to start, preparation returns to `IDLE` with no error.
 Provider broadcasts are created only after capture consent to avoid abandoned
 remote broadcasts when permission is cancelled.
 

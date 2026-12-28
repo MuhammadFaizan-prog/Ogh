@@ -2,6 +2,7 @@ package com.ogh.app.oauth
 
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -11,6 +12,8 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class TwitchDeviceAuthClientTest {
 
@@ -103,7 +106,7 @@ class TwitchDeviceAuthClientTest {
     }
 
     @Test
-    fun revoke_usesClientIdAndTokenWithoutASecret() {
+    fun revoke_usesClientIdAndTokenWithoutASecret() = runBlocking<Unit> {
         server.enqueue(MockResponse().setResponseCode(200))
 
         client.revokeAccount("public-client", twitchAccount())
@@ -118,7 +121,7 @@ class TwitchDeviceAuthClientTest {
 
     /** An expired access token is renewed so the grant behind its refresh token is revoked too. */
     @Test
-    fun revoke_renewsAnInvalidAccessTokenAndRevokesTheNewOne() {
+    fun revoke_renewsAnInvalidAccessTokenAndRevokesTheNewOne() = runBlocking<Unit> {
         server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
         server.enqueue(jsonResponse(REFRESHED_TOKEN))
         server.enqueue(MockResponse().setResponseCode(200))
@@ -140,7 +143,7 @@ class TwitchDeviceAuthClientTest {
      * succeeded, finds both tokens rejected: nothing is left to revoke, so removal can go ahead.
      */
     @Test
-    fun revoke_treatsRejectedAccessAndRefreshTokensAsRevoked() {
+    fun revoke_treatsRejectedAccessAndRefreshTokensAsRevoked() = runBlocking<Unit> {
         server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
         server.enqueue(jsonResponse(INVALID_REFRESH_TOKEN).setResponseCode(400))
 
@@ -150,7 +153,7 @@ class TwitchDeviceAuthClientTest {
     }
 
     @Test
-    fun revoke_otherFailuresStillFail() {
+    fun revoke_otherFailuresStillFail() = runBlocking<Unit> {
         server.enqueue(jsonResponse("""{"status":404,"message":"client does not exist"}""").setResponseCode(404))
         assertFailsWith<TwitchAuthException> { client.revokeAccount("public-client", twitchAccount()) }
 
@@ -162,6 +165,45 @@ class TwitchDeviceAuthClientTest {
         server.enqueue(jsonResponse(REFRESHED_TOKEN))
         server.enqueue(MockResponse().setResponseCode(500))
         assertFailsWith<TwitchAuthException> { client.revokeAccount("public-client", twitchAccount()) }
+    }
+
+    /**
+     * Review thread 5073734133: Twitch refresh tokens are single-use. When the refresh made to
+     * revoke succeeds but revoking its new access token fails, the rotated tokens are already
+     * saved for the same sign-in, on disk too, so the retry revokes them instead of finding the
+     * consumed refresh token rejected and reporting success.
+     */
+    @Test
+    fun revoke_savesRotatedTokensBeforeRevokingSoAFailedRevocationCanBeRetried() = runBlocking<Unit> {
+        val disk = FakeTokenStorage()
+        val tokens = TokenManager(disk, Dispatchers.Unconfined, SilentTokenLog)
+        val stored = twitchAccount()
+        assertTrue(tokens.saveNewSignIn(stored))
+        server.enqueue(jsonResponse(INVALID_TOKEN).setResponseCode(400))
+        server.enqueue(jsonResponse(REFRESHED_TOKEN))
+        server.enqueue(MockResponse().setResponseCode(503))
+
+        assertFailsWith<TwitchAuthException> {
+            client.revokeAccount("public-client", stored) { tokens.keepRotatedTokens(it) }
+        }
+
+        val rotated = stored.copy(
+            accessToken = "new-access-token",
+            refreshToken = "new-refresh-token",
+            expiresAtMs = 1_000L + 3_600_000L,
+        )
+        assertEquals(rotated, tokens.getAccount(StreamingProvider.TWITCH))
+        assertEquals(rotated, TokenManager(disk.restarted(), Dispatchers.Unconfined, SilentTokenLog)
+            .getAccount(StreamingProvider.TWITCH))
+        repeat(3) { server.takeRequest() }
+
+        // The retry, as Disconnect makes it, reads the stored account and revokes the new token.
+        server.enqueue(MockResponse().setResponseCode(200))
+        client.revokeAccount("public-client", assertNotNull(tokens.getAccount(StreamingProvider.TWITCH))) {
+            tokens.keepRotatedTokens(it)
+        }
+        assertEquals("client_id=public-client&token=new-access-token", server.takeRequest().body.readUtf8())
+        assertEquals(4, server.requestCount)
     }
 
     private fun twitchAccount() = ProviderAccount(

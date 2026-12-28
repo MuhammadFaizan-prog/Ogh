@@ -6,6 +6,7 @@ import com.ogh.app.oauth.FakeTokenStorage
 import com.ogh.app.oauth.PendingRemoval
 import com.ogh.app.oauth.SilentTokenLog
 import com.ogh.app.oauth.TokenManager
+import com.ogh.app.oauth.TwitchDeviceAuthorization
 import com.ogh.app.viewmodel.StreamViewModel
 import com.ogh.shared.domain.Destination
 import com.ogh.shared.domain.DestinationType
@@ -19,10 +20,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -447,6 +451,192 @@ class ProviderConnectionFlowTest {
         assertEquals(sessionList, app.vm.destinationRepository.destinations.value)
         assertEquals("Live", app.vm.statusMessage.value)
     }
+
+    /**
+     * Review thread 5073734128: a sign-in superseded during its save never becomes the account
+     * after a restart, whether the process dies between its write and its cleanup, before an
+     * unsuperseded sign-in is accepted, or the cleanup fails or throws. Its staged record comes
+     * back as a pending removal: never usable, never shown as a destination, and revocable.
+     */
+    @Test
+    fun interruptedSave_neverComesBackAsTheAccountAfterRestart() = flowTest {
+        for (provider in StreamingProvider.entries) {
+            for (mode in listOf("crash", "crash before acceptance", "failed cleanup", "thrown cleanup")) {
+                val app = App()
+                val earlier = app.signIn(provider)
+                app.toggle(provider)
+                val reported = app.messages.size
+                var commits = 0
+                // What reached disk when the process died, read by a new process afterwards.
+                var crashed: Pair<FakeTokenStorage, FlowSettings>? = null
+                app.disk.beforeCommit = {
+                    commits += 1
+                    when (commits) {
+                        // The staged write: a Connect pressed now supersedes the sign-in.
+                        1 -> {
+                            if (mode != "crash before acceptance") app.vm.beginProviderSignIn(provider)
+                            if (mode == "thrown cleanup") app.disk.failEncryption = true
+                        }
+                        // The cleanup, or the acceptance of a sign-in that was not superseded.
+                        2 -> {
+                            if (mode.startsWith("crash")) crashed = app.disk.restarted() to app.settings.copy()
+                            if (mode == "failed cleanup") app.disk.commitsToFail = 1
+                        }
+                    }
+                }
+                val signIn = account(provider)
+                app.connect(provider) { signIn }
+                advanceUntilIdle()
+                app.disk.beforeCommit = null
+                app.disk.failEncryption = false
+
+                if (mode == "crash before acceptance") {
+                    assertEquals(signIn, app.tokens.getAccount(provider))
+                } else {
+                    assertEquals(earlier, app.tokens.getAccount(provider))
+                    assertEquals(reported, app.messages.size)
+                }
+                val restarted = crashed?.let { (disk, settings) -> App(disk, settings) } ?: app.restarted()
+                assertEquals(earlier, restarted.tokens.getAccount(provider), mode)
+                assertFalse(restarted.row(provider)!!.enabled, mode)
+                assertEquals(PendingRemoval(signIn.signInId, signIn), restarted.tokens.pendingRemoval(provider), mode)
+
+                // Disconnect removes the account, then the unfinished sign-in, revoking each.
+                restarted.disconnect(provider)
+                advanceUntilIdle()
+                assertNull(restarted.tokens.getAccount(provider))
+                assertNull(restarted.row(provider))
+                restarted.disconnect(provider)
+                advanceUntilIdle()
+                assertEquals(listOf(earlier, signIn), restarted.revoked, mode)
+                assertNull(restarted.tokens.pendingRemoval(provider))
+                val clean = restarted.restarted()
+                assertNull(clean.tokens.getAccount(provider))
+                assertNull(clean.tokens.pendingRemoval(provider))
+            }
+        }
+    }
+
+    /**
+     * Review thread 5073734113: Connect stays available while a Twitch device code is requested,
+     * so a code returned for a Connect that a later Connect or a disconnect superseded, which
+     * could never complete, is not opened or shown, and its failure is not reported. The current
+     * attempt's code is shown.
+     */
+    @Test
+    fun lateTwitchDeviceCode_fromASupersededConnectIsNotShown() = flowTest {
+        val provider = StreamingProvider.TWITCH
+        for (supersededBy in listOf("connect", "disconnect")) {
+            for (fails in listOf(false, true)) {
+                val app = App()
+                app.signIn(provider)
+                val shown = mutableListOf<String>()
+                val failures = mutableListOf<String>()
+                val late = CompletableDeferred<TwitchDeviceAuthorization>()
+                val first = app.vm.beginProviderSignIn(provider)
+                val request = async {
+                    requestTwitchDeviceCode(
+                        isCurrent = { app.vm.isCurrentSignIn(provider, first) },
+                        request = { late.await() },
+                        present = { shown += it.userCode },
+                        reportFailure = { failures += it },
+                    )
+                }
+                advanceUntilIdle()
+
+                if (supersededBy == "connect") app.vm.beginProviderSignIn(provider) else app.disconnect(provider)
+                advanceUntilIdle()
+                if (fails) late.completeExceptionally(IOException("late failure")) else late.complete(deviceCode("LATE"))
+
+                assertNull(request.await())
+                assertEquals(emptyList(), shown)
+                assertEquals(emptyList(), failures)
+            }
+        }
+
+        // The current attempt shows its code, or reports its failure.
+        val app = App()
+        val shown = mutableListOf<String>()
+        val failures = mutableListOf<String>()
+        val attempt = app.vm.beginProviderSignIn(provider)
+        val code = deviceCode("CURRENT")
+        assertEquals(
+            code,
+            requestTwitchDeviceCode({ app.vm.isCurrentSignIn(provider, attempt) }, { code }, { shown += it.userCode }, { failures += it }),
+        )
+        assertNull(
+            requestTwitchDeviceCode({ app.vm.isCurrentSignIn(provider, attempt) }, { throw IOException("offline") }, { shown += it.userCode }, { failures += it }),
+        )
+        assertEquals(listOf("CURRENT"), shown)
+        assertEquals(listOf("offline"), failures)
+    }
+
+    /**
+     * Review thread 5073734121: when the wait for the capture service is cancelled, such as when
+     * the Activity is destroyed, preparation returns to idle with no error so Go Live can be
+     * pressed again, and the cancellation is rethrown. A wait that already started the stream is
+     * left alone.
+     */
+    @Test
+    fun cancelledServiceWait_returnsPreparationToIdleAndRethrows() = flowTest {
+        val app = App(manual = listOf(manualDestination()))
+        assertTrue(app.vm.beginPreparing())
+        var started = false
+        var thrown: Throwable? = null
+        val wait = launch {
+            try {
+                startWhenServiceReady(app.vm, serviceReady = { false }, attempts = 30, pollMs = 100) { started = true }
+            } catch (e: CancellationException) {
+                thrown = e
+                throw e
+            }
+        }
+        advanceTimeBy(250)
+        assertEquals(StreamState.PREPARING, app.vm.streamState.value)
+
+        wait.cancel()
+        advanceUntilIdle()
+
+        assertTrue(thrown is CancellationException)
+        assertTrue(wait.isCancelled)
+        assertFalse(started)
+        assertEquals(StreamState.IDLE, app.vm.streamState.value)
+        assertEquals("Stream preparation was interrupted. Go Live again.", app.vm.statusMessage.value)
+        assertTrue(app.vm.beginPreparing())
+
+        // Once the stream started, a later cancellation does not reset it.
+        var ready = false
+        val live = launch {
+            startWhenServiceReady(app.vm, serviceReady = { ready }, attempts = 30, pollMs = 100) {
+                app.vm.onConnectionSuccess()
+            }
+            awaitCancellation()
+        }
+        advanceTimeBy(150)
+        ready = true
+        advanceTimeBy(150)
+        assertEquals(StreamState.STREAMING, app.vm.streamState.value)
+        live.cancel()
+        advanceUntilIdle()
+        assertEquals(StreamState.STREAMING, app.vm.streamState.value)
+
+        // A service that never starts is still a failure for the caller to report.
+        app.vm.stopStreaming()
+        advanceUntilIdle()
+        assertTrue(app.vm.beginPreparing())
+        val result = async { startWhenServiceReady(app.vm, { false }, attempts = 3, pollMs = 100) { started = true } }
+        advanceUntilIdle()
+        assertFalse(result.await())
+        assertFalse(started)
+    }
+
+    private fun deviceCode(userCode: String) = TwitchDeviceAuthorization(
+        deviceCode = "device-$userCode",
+        userCode = userCode,
+        verificationUri = "https://www.twitch.tv/activate",
+        expiresInSeconds = 1800,
+        intervalSeconds = 0,
+    )
 
     private fun flowTest(body: suspend TestScope.() -> Unit) = runTest(scheduler) { body() }
 

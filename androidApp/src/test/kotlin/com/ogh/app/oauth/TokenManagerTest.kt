@@ -222,6 +222,72 @@ class TokenManagerTest {
         assertEquals(next, tokens.getAccount(StreamingProvider.TWITCH))
     }
 
+    /**
+     * Review thread 5073734133: tokens rotated while revoking a pending removal, which is no
+     * usable account, replace the tokens it holds for the retry and reach disk as a staged
+     * record, which a restart loads as the same pending removal and never as an account.
+     */
+    @Test
+    fun rotatedTokensOfAPendingRemoval_areKeptForItsRetry() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val earlier = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L)
+        assertTrue(tokens.saveNewSignIn(earlier))
+        disk.commitsToFail = 2
+        assertFalse(tokens.saveNewSignIn(ProviderAccount(StreamingProvider.TWITCH, "a2", "r2", 1L)))
+        assertEquals(PendingRemoval(earlier.signInId, earlier), tokens.pendingRemoval(StreamingProvider.TWITCH))
+
+        val rotated = earlier.copy(accessToken = "a1-new", refreshToken = "r1-new")
+        assertTrue(tokens.keepRotatedTokens(rotated))
+
+        assertNull(tokens.getAccount(StreamingProvider.TWITCH))
+        assertEquals(PendingRemoval(earlier.signInId, rotated), tokens.pendingRemoval(StreamingProvider.TWITCH))
+        val restartedDisk = disk.restarted()
+        val restarted = tokenManager(restartedDisk)
+        assertNull(restarted.getAccount(StreamingProvider.TWITCH))
+        assertEquals(PendingRemoval(earlier.signInId, rotated), restarted.pendingRemoval(StreamingProvider.TWITCH))
+        // Tokens of another sign-in are not kept.
+        assertFalse(tokens.keepRotatedTokens(ProviderAccount(StreamingProvider.TWITCH, "x", "y", 1L)))
+
+        assertTrue(restarted.removeIfSameSignIn(StreamingProvider.TWITCH, earlier.signInId))
+        assertNull(restarted.pendingRemoval(StreamingProvider.TWITCH))
+        assertTrue(restartedDisk.restarted().keys().isEmpty())
+    }
+
+    /**
+     * Review thread 5073734128: a sign-in superseded while it is written never becomes the
+     * account on disk. A thrown encryption error while its staged copy is removed leaves that
+     * copy in storage; it stays a pending removal with its tokens and a restart never loads it
+     * as the account, even after later commits write it out.
+     */
+    @Test
+    fun supersededSignInWhoseCleanupThrows_isNeverLoadedAsTheAccount() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val earlier = ProviderAccount(provider, "a1", "r1", 1L)
+            assertTrue(tokens.saveNewSignIn(earlier))
+            var current = true
+            disk.beforeCommit = {
+                disk.beforeCommit = null
+                current = false
+                disk.failEncryption = true
+            }
+            val superseded = ProviderAccount(provider, "a2", "r2", 1L)
+
+            assertFalse(tokens.saveNewSignIn(superseded) { current })
+            disk.failEncryption = false
+
+            assertEquals(earlier, tokens.getAccount(provider))
+            assertEquals(PendingRemoval(superseded.signInId, superseded), tokens.pendingRemoval(provider))
+            val other = StreamingProvider.entries.first { it != provider }
+            assertTrue(tokens.saveNewSignIn(ProviderAccount(other, "o", "or", 1L)))
+            val restarted = tokenManager(disk.restarted())
+            assertEquals(earlier, restarted.getAccount(provider))
+            assertEquals(PendingRemoval(superseded.signInId, superseded), restarted.pendingRemoval(provider))
+        }
+    }
+
     private fun TestScope.tokenManager(disk: FakeTokenStorage) =
         TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog)
 

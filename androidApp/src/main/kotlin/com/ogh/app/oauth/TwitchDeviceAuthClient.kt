@@ -57,8 +57,16 @@ class TwitchDeviceAuthClient(
      * expired one or one revoked by an earlier attempt. Its refresh token can still be live, so it
      * is exchanged and the new access token revoked; when Twitch rejects the refresh token too, no
      * grant is left and the account counts as revoked. Other failures throw.
+     *
+     * Twitch refresh tokens are single-use, so the exchange consumes the stored one. The rotated
+     * tokens are handed to [keepRotated] before the new access token is revoked, so a revocation
+     * that fails can be retried with them.
      */
-    fun revokeAccount(clientId: String, account: ProviderAccount) {
+    suspend fun revokeAccount(
+        clientId: String,
+        account: ProviderAccount,
+        keepRotated: suspend (ProviderAccount) -> Unit = {},
+    ) {
         val first = requestRevoke(clientId, account.accessToken)
         if (first.code in 200..299) return
         if (!first.hasMessage(400, "Invalid token")) throw TwitchAuthException("Could not revoke Twitch access")
@@ -66,7 +74,13 @@ class TwitchDeviceAuthClient(
         val refreshed = requestRefresh(clientId, refreshToken)
         if (refreshed.hasMessage(400, "Invalid refresh token")) return
         if (refreshed.code !in 200..299) throw TwitchAuthException("Could not revoke Twitch access")
-        if (requestRevoke(clientId, refreshed.json.getString("access_token")).code !in 200..299) {
+        val rotated = account.copy(
+            accessToken = refreshed.json.getString("access_token"),
+            refreshToken = refreshed.json.optString("refresh_token").ifEmpty { null },
+            expiresAtMs = nowMs() + refreshed.json.optLong("expires_in") * 1_000,
+        )
+        keepRotated(rotated)
+        if (requestRevoke(clientId, rotated.accessToken).code !in 200..299) {
             throw TwitchAuthException("Could not revoke Twitch access")
         }
     }
