@@ -99,18 +99,7 @@ class TokenManager internal constructor(
 
     /** Called with [lock] held. */
     private fun writeAccount(store: TokenStorage, account: ProviderAccount): Boolean {
-        val key = account.provider.name
-        val written = store.writeAll(
-            mapOf(
-                "${key}_access_token" to account.accessToken,
-                "${key}_refresh_token" to account.refreshToken,
-                "${key}_expires_at" to account.expiresAtMs.toString(),
-                "${key}_user_name" to account.userName,
-                "${key}_channel_id" to account.channelId,
-                "${key}_sign_in_id" to account.signInId,
-            ),
-        )
-        if (!written) return false
+        if (!commitRecord(store, account.provider, recordOf(account))) return false
         _accounts.update { it + (account.provider to account) }
         log.info("Account saved: ${account.provider.displayName}")
         return true
@@ -118,10 +107,58 @@ class TokenManager internal constructor(
 
     /** Called with [lock] held, or during construction. */
     private fun removeStoredAccount(store: TokenStorage, provider: StreamingProvider): Boolean {
-        if (!store.removeAll(accountKeys(provider))) return false
+        if (!commitRecord(store, provider, accountKeys(provider).associateWith { null })) {
+            // Dropping an uncertain record (see commitRecord) is the removal that was asked for.
+            return _accounts.value[provider] == null
+        }
         _accounts.update { it - provider }
         log.info("Account removed: ${provider.displayName}")
         return true
+    }
+
+    /**
+     * Commits [values] of the record of [provider]. Called with [lock] held, or during
+     * construction.
+     *
+     * Android applies an edit in memory before writing it, and keeps it there when the commit
+     * fails, so the next commit of any key would write it. After a failed commit the published
+     * record is written back, so a failed sign-in can never reach disk later and outlive the
+     * account whose switch the user saved. When that write fails too, the failed change may still
+     * reach disk, so the record is dropped: a restart then finds no account, and no destination
+     * can start on for a sign-in the user did not keep.
+     */
+    private fun commitRecord(
+        store: TokenStorage,
+        provider: StreamingProvider,
+        values: Map<String, String?>,
+    ): Boolean {
+        if (store.writeAll(values)) return true
+        val published = _accounts.value[provider]
+        val restore = published?.let(::recordOf) ?: accountKeys(provider).associateWith { null }
+        val restored = runCatching { store.writeAll(restore) }
+            .onFailure { log.error("Failed to restore the ${provider.displayName} account", it) }
+            .getOrDefault(false)
+        if (!restored) {
+            runCatching { store.removeAll(accountKeys(provider)) }
+                .onFailure { log.error("Failed to remove the ${provider.displayName} account", it) }
+            if (published != null) {
+                _accounts.update { it - provider }
+                log.info("Account dropped after a failed write: ${provider.displayName}")
+            }
+        }
+        return false
+    }
+
+    private fun recordOf(account: ProviderAccount): Map<String, String?> {
+        val key = account.provider.name
+        return mapOf(
+            "${key}_access_token" to account.accessToken,
+            "${key}_refresh_token" to account.refreshToken,
+            "${key}_expires_at" to account.expiresAtMs.toString(),
+            "${key}_user_name" to account.userName,
+            "${key}_channel_id" to account.channelId,
+            "${key}_sign_in_id" to account.signInId,
+        )
     }
 
     private fun accountKeys(provider: StreamingProvider): List<String> {

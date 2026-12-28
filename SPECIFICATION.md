@@ -172,7 +172,12 @@ account label.
 Connecting creates exactly one provider-managed destination. Each sign-in has
 its own random identifier, kept with the encrypted account record and unchanged
 by filling in channel details or refreshing tokens. Each account record change
-is written in one commit and used only once it is on disk. A YouTube sign-in is
+is written in one commit and used only once it is on disk; after a failed
+commit the previous record is written back, and if that also fails the record
+is removed, so a failed change can never reach disk with a later write. Sign-in
+completion (token exchange result, YouTube channel lookup, Twitch approval
+wait) and disconnection run in the view model, so they finish and report their
+result when the activity is recreated meanwhile. A YouTube sign-in is
 stored only after its channel lookup succeeds, so a failed lookup leaves any
 earlier account untouched. A token refresh is saved only while the sign-in that
 requested it is still stored, and disconnection removes an account only while

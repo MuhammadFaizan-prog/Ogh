@@ -17,6 +17,10 @@ import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -218,6 +222,10 @@ class StreamViewModelTest {
                 assertEquals(false, store.enabled(youtube))
                 false
             }))
+            assertEquals(
+                "Could not revoke YouTube access. Check your connection and try again.",
+                vm.destinationMessages.first(),
+            )
             assertEquals(false, store.enabled(youtube))
             assertFalse(vm.destinationRepository.getById(destination.id)!!.enabled)
             store.failWrites = true
@@ -1017,6 +1025,118 @@ class StreamViewModelTest {
             val restarted = StreamViewModel(providerSettings = store.copy()).withAccounts(accounts.copy())
             restarted.restoreDestinations(emptyList())
             assertFalse(restarted.destinationRepository.destinations.value.single().enabled)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    /**
+     * Review thread 5069106983: sign-in completion belongs to the view model, so it finishes and
+     * reports its result after the Activity that started it is destroyed.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSignIn_completesAndReportsAfterTheActivityIsGone() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val accounts = FakeAccounts()
+            val vm = StreamViewModel(providerSettings = FakeProviderSettings()).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            val approval = CompletableDeferred<ProviderAccount>()
+            val activityScope = CoroutineScope(coroutineContext + Job())
+
+            activityScope.launch {
+                vm.completeProviderSignIn(
+                    StreamingProvider.TWITCH,
+                    resolveAccount = { approval.await() },
+                    saveAccount = { account -> accounts.signIns[account.provider] = account.signInId; true },
+                )
+            }
+            runCurrent()
+            activityScope.cancel()
+            val account = ProviderAccount(StreamingProvider.TWITCH, "access", "refresh", 1L, "streamer")
+            approval.complete(account)
+            advanceUntilIdle()
+
+            assertEquals(account.signInId, accounts.signIns[StreamingProvider.TWITCH])
+            assertTrue(vm.destinationRepository.destinations.value.single().enabled)
+            assertEquals("Connected to Twitch", vm.destinationMessages.first())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerSignIn_failureIsReportedAfterTheActivityIsGone() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val accounts = FakeAccounts()
+            val vm = StreamViewModel(providerSettings = FakeProviderSettings()).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            val lookup = CompletableDeferred<ProviderAccount>()
+            val activityScope = CoroutineScope(coroutineContext + Job())
+
+            activityScope.launch {
+                vm.completeProviderSignIn(
+                    StreamingProvider.YOUTUBE,
+                    resolveAccount = { lookup.await() },
+                    saveAccount = { error("A failed lookup stores nothing") },
+                )
+            }
+            runCurrent()
+            activityScope.cancel()
+            lookup.completeExceptionally(IOException("Could not load the YouTube channel"))
+            advanceUntilIdle()
+
+            assertNull(accounts.signIns[StreamingProvider.YOUTUBE])
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+            assertEquals("Could not load the YouTube channel", vm.destinationMessages.first())
+
+            vm.completeProviderSignIn(
+                StreamingProvider.YOUTUBE,
+                resolveAccount = { ProviderAccount(StreamingProvider.YOUTUBE, "access", "refresh", 1L) },
+                saveAccount = { false },
+            )
+            advanceUntilIdle()
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+            assertEquals("Secure account storage is unavailable", vm.destinationMessages.first())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun providerDisconnect_finishesAfterTheActivityIsGone() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val store = FakeProviderSettings()
+            val accounts = FakeAccounts()
+            val signIn = accounts.signIn(StreamingProvider.YOUTUBE)
+            store.setEnabled(StreamingProvider.YOUTUBE, signIn, false)
+            val vm = StreamViewModel(providerSettings = store).withAccounts(accounts)
+            vm.restoreDestinations(emptyList())
+            val revocation = CompletableDeferred<Boolean>()
+            val activityScope = CoroutineScope(coroutineContext + Job())
+
+            activityScope.launch {
+                vm.disconnectProvider(
+                    StreamingProvider.YOUTUBE,
+                    signIn,
+                    revoke = { revocation.await() },
+                    forgetAccount = { accounts.remove(StreamingProvider.YOUTUBE) },
+                )
+            }
+            runCurrent()
+            activityScope.cancel()
+            revocation.complete(true)
+            advanceUntilIdle()
+
+            assertNull(accounts.signIns[StreamingProvider.YOUTUBE])
+            assertTrue(vm.destinationRepository.destinations.value.isEmpty())
+            assertNull(store.saved[StreamingProvider.YOUTUBE])
+            assertEquals("Disconnected from YouTube", vm.destinationMessages.first())
         } finally {
             Dispatchers.resetMain()
         }

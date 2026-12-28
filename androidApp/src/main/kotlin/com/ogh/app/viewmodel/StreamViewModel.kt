@@ -16,6 +16,7 @@ import com.ogh.shared.domain.DestinationConnectionStatus
 import com.ogh.shared.domain.DestinationType
 import com.ogh.shared.domain.LogLevel
 import com.ogh.shared.domain.PlannedEndpoint
+import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamEndpointPlanner
@@ -25,6 +26,7 @@ import com.ogh.shared.domain.Subsystems
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
 import com.ogh.shared.validation.RtmpValidator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -331,6 +333,57 @@ class StreamViewModel(
     }
 
     /**
+     * Finishes a sign-in of [provider] in the view model's scope, so it completes and reports its
+     * result through [destinationMessages] even when the Activity that started it is destroyed.
+     * [resolveAccount] waits for the new sign-in's account, such as a YouTube channel lookup or a
+     * Twitch approval, and throws with a message for the user when it fails. [saveAccount]
+     * stores it; a new Activity reads the stored account from the process-wide store.
+     */
+    fun completeProviderSignIn(
+        provider: StreamingProvider,
+        resolveAccount: suspend () -> ProviderAccount,
+        saveAccount: suspend (ProviderAccount) -> Boolean,
+    ): Job = viewModelScope.launch {
+        val account = try {
+            resolveAccount()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            destinationNotices.trySend(e.message ?: "${provider.displayName} authentication failed")
+            return@launch
+        }
+        if (!saveAccount(account)) {
+            destinationNotices.trySend("Secure account storage is unavailable")
+            return@launch
+        }
+        val message = when {
+            addProviderDestination(provider, account.signInId) -> "Connected to ${provider.displayName}"
+            // A sign-in replaced by a newer one says nothing; the newer one reports its own result.
+            storedSignIn(provider) != null -> return@launch
+            else -> "${provider.displayName} was disconnected while connecting. Connect again."
+        }
+        destinationNotices.trySend(message)
+    }
+
+    /** Reports a sign-in that failed before it produced an account. */
+    fun reportSignInFailure(message: String) {
+        destinationNotices.trySend(message)
+    }
+
+    /**
+     * Runs [removeProviderDestination] in the view model's scope, so a disconnect is not cut
+     * short between revocation and removal when the Activity is destroyed.
+     */
+    fun disconnectProvider(
+        provider: StreamingProvider,
+        signInId: String,
+        revoke: suspend () -> Boolean,
+        forgetAccount: suspend () -> Boolean,
+    ): Job = viewModelScope.launch {
+        removeProviderDestination(provider, signInId, revoke, forgetAccount)
+    }
+
+    /**
      * Revokes the sign-in [signInId] of [provider], then removes its account, destination and
      * saved switch.
      *
@@ -362,7 +415,12 @@ class StreamViewModel(
         }
         if (!started) return false
         try {
-            if (!revoke()) return false
+            if (!revoke()) {
+                destinationNotices.trySend(
+                    "Could not revoke ${provider.displayName} access. Check your connection and try again.",
+                )
+                return false
+            }
             return providerPreferenceLock.withLock {
                 val stored = storedSignIn(provider)
                 if (stored != null && (stored != signInId || !forgetAccount())) {

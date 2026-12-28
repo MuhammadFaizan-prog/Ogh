@@ -77,6 +77,7 @@ import kotlinx.coroutines.flow.combine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
+import java.io.IOException
 
 /**
  * Main entry point for the Ogh application.
@@ -282,64 +283,36 @@ class MainActivity : ComponentActivity() {
         pendingOAuthProvider = null
 
         val data = result.data
-        if (data != null) {
-            oauthManager.handleAuthResponse(
-                intent = data,
-                provider = provider,
-                onSuccess = { account ->
-                    lifecycleScope.launch {
+        if (data == null) {
+            Toast.makeText(this, "Authentication cancelled", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        // The token exchange can finish after this Activity is destroyed, so its result goes to
+        // the view model, and nothing it runs holds this Activity.
+        val vm = viewModel
+        val tokens = tokenManager
+        val channels = youTubeApiClient
+        val revoker = googleTokenRevoker
+        oauthManager.handleAuthResponse(
+            intent = data,
+            provider = provider,
+            onSuccess = { account ->
+                vm.completeProviderSignIn(
+                    provider,
+                    resolveAccount = {
                         // YouTube is stored only once its channel is known, so a failed lookup
                         // leaves any earlier account, its destination and its switch untouched.
-                        val resolvedAccount = if (provider == StreamingProvider.YOUTUBE) {
-                            val channelResult = runCatching {
-                                val channel = withContext(Dispatchers.IO) {
-                                    youTubeApiClient.getCurrentChannel(account.accessToken)
-                                }
-                                account.copy(userName = channel.title, channelId = channel.id)
-                            }
-                            if (channelResult.isFailure) {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        googleTokenRevoker.revoke(
-                                            account.refreshToken ?: account.accessToken,
-                                        )
-                                    }
-                                }
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    channelResult.exceptionOrNull()?.message
-                                        ?: "Could not load the YouTube channel",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                                return@launch
-                            }
-                            channelResult.getOrThrow()
+                        if (provider == StreamingProvider.YOUTUBE) {
+                            withYouTubeChannel(account, channels, revoker)
                         } else {
                             account
                         }
-                        if (!tokenManager.saveNewSignIn(resolvedAccount)) {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Secure account storage is unavailable",
-                                Toast.LENGTH_LONG,
-                            ).show()
-                            return@launch
-                        }
-                        showConnectionResult(
-                            provider,
-                            viewModel.addProviderDestination(provider, resolvedAccount.signInId),
-                        )
-                    }
-                },
-                onError = { error ->
-                    runOnUiThread {
-                        Toast.makeText(this, "Auth failed: $error", Toast.LENGTH_LONG).show()
-                    }
-                },
-            )
-        } else {
-            Toast.makeText(this, "Authentication cancelled", Toast.LENGTH_SHORT).show()
-        }
+                    },
+                    saveAccount = tokens::saveNewSignIn,
+                )
+            },
+            onError = { error -> vm.reportSignInFailure("Auth failed: $error") },
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -837,90 +810,50 @@ class MainActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
-            runCatching {
-                val authorization = withContext(Dispatchers.IO) {
+            val authorization = try {
+                withContext(Dispatchers.IO) {
                     twitchAuthClient.requestDeviceAuthorization(clientId)
-                }
-                startActivity(Intent(Intent.ACTION_VIEW, authorization.verificationUri.toUri()))
+                }.also { startActivity(Intent(Intent.ACTION_VIEW, it.verificationUri.toUri())) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 Toast.makeText(
                     this@MainActivity,
-                    "Approve code ${authorization.userCode} in Twitch",
+                    e.message ?: "Twitch authentication failed",
                     Toast.LENGTH_LONG,
                 ).show()
-                val account = withContext(Dispatchers.IO) {
-                    twitchAuthClient.awaitAccount(clientId, authorization)
-                }
-                if (!tokenManager.saveNewSignIn(account)) {
-                    error("Secure token storage is unavailable")
-                }
-                showConnectionResult(
-                    StreamingProvider.TWITCH,
-                    viewModel.addProviderDestination(StreamingProvider.TWITCH, account.signInId),
-                )
-            }.onFailure { error ->
-                Toast.makeText(
-                    this@MainActivity,
-                    error.message ?: "Twitch authentication failed",
-                    Toast.LENGTH_LONG,
-                ).show()
+                return@launch
             }
-        }
-    }
-
-    private fun disconnectProvider(provider: StreamingProvider) {
-        lifecycleScope.launch {
-            val account = tokenManager.getAccount(provider) ?: return@launch
-            viewModel.removeProviderDestination(
-                provider,
-                account.signInId,
-                revoke = { revokeProviderAccess(provider, account) },
-                forgetAccount = { tokenManager.removeIfSameSignIn(provider, account.signInId) },
+            Toast.makeText(
+                this@MainActivity,
+                "Approve code ${authorization.userCode} in Twitch",
+                Toast.LENGTH_LONG,
+            ).show()
+            // The user approves in the browser, which can recreate this Activity, so the view
+            // model waits for the approval.
+            val client = twitchAuthClient
+            viewModel.completeProviderSignIn(
+                StreamingProvider.TWITCH,
+                resolveAccount = {
+                    withContext(Dispatchers.IO) { client.awaitAccount(clientId, authorization) }
+                },
+                saveAccount = tokenManager::saveNewSignIn,
             )
         }
     }
 
-    /** A sign-in replaced by a newer one says nothing; the newer one reports its own result. */
-    private fun showConnectionResult(provider: StreamingProvider, connected: Boolean) {
-        val message = when {
-            connected -> "Connected to ${provider.displayName}"
-            tokenManager.getAccount(provider) == null ->
-                "${provider.displayName} was disconnected while connecting. Connect again."
-            else -> return
-        }
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-    }
-
-    /** Returns false, after telling the user, when the provider could not revoke the account. */
-    private suspend fun revokeProviderAccess(
-        provider: StreamingProvider,
-        account: ProviderAccount,
-    ): Boolean {
-        val revoked = try {
-            withContext(Dispatchers.IO) {
-                when (provider) {
-                    StreamingProvider.YOUTUBE ->
-                        googleTokenRevoker.revoke(account.refreshToken ?: account.accessToken)
-                    StreamingProvider.TWITCH -> {
-                        val clientId = OAuthConfig.getClientId(provider, this@MainActivity)
-                            ?: error("Configure the Twitch client ID")
-                        twitchAuthClient.revoke(clientId, account.accessToken)
-                    }
-                }
-            }
-            true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
-        }
-        if (!revoked) {
-            Toast.makeText(
-                this,
-                "Could not revoke ${provider.displayName} access. Check your connection and try again.",
-                Toast.LENGTH_LONG,
-            ).show()
-        }
-        return revoked
+    private fun disconnectProvider(provider: StreamingProvider) {
+        val account = tokenManager.getAccount(provider) ?: return
+        val tokens = tokenManager
+        val twitchClientId = OAuthConfig.getClientId(StreamingProvider.TWITCH, this)
+        val googleRevoker = googleTokenRevoker
+        val twitchClient = twitchAuthClient
+        viewModel.disconnectProvider(
+            provider,
+            account.signInId,
+            revoke = { revokeProviderAccess(account, twitchClientId, googleRevoker, twitchClient) },
+            forgetAccount = { tokens.removeIfSameSignIn(provider, account.signInId) },
+        )
     }
 
     /**
@@ -1220,4 +1153,46 @@ internal fun nextCameraSource(
     if (cameras.isEmpty()) return null
     val currentIndex = cameras.indexOf(current)
     return if (currentIndex < 0) cameras.first() else cameras[(currentIndex + 1) % cameras.size]
+}
+
+/**
+ * Adds the channel of a new YouTube sign-in. When the lookup fails, the sign-in is revoked and
+ * the failure is thrown with a message for the user.
+ */
+private suspend fun withYouTubeChannel(
+    account: ProviderAccount,
+    channels: YouTubeApiClient,
+    revoker: GoogleTokenRevoker,
+): ProviderAccount = withContext(Dispatchers.IO) {
+    try {
+        val channel = channels.getCurrentChannel(account.accessToken)
+        account.copy(userName = channel.title, channelId = channel.id)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        runCatching { revoker.revoke(account.refreshToken ?: account.accessToken) }
+        throw IOException(e.message ?: "Could not load the YouTube channel", e)
+    }
+}
+
+/** Returns false when the provider could not revoke the account. */
+private suspend fun revokeProviderAccess(
+    account: ProviderAccount,
+    twitchClientId: String?,
+    googleRevoker: GoogleTokenRevoker,
+    twitchClient: TwitchDeviceAuthClient,
+): Boolean = try {
+    withContext(Dispatchers.IO) {
+        when (account.provider) {
+            StreamingProvider.YOUTUBE ->
+                googleRevoker.revoke(account.refreshToken ?: account.accessToken)
+            StreamingProvider.TWITCH ->
+                twitchClient.revoke(twitchClientId ?: error("Configure the Twitch client ID"), account.accessToken)
+        }
+    }
+    true
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    false
 }
