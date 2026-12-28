@@ -33,6 +33,13 @@ class TokenManager internal constructor(
     private val storage: TokenStorage?,
     private val ioDispatcher: CoroutineDispatcher,
     private val log: TokenLog,
+    /**
+     * Where earlier versions stored their values, read once to move them into [storage] and then
+     * removed. When it is another file than [storage], only removals are ever written to it, and
+     * only after the state they moved is on disk in [storage]; when it is [storage] itself, they
+     * are removed in the same commit.
+     */
+    private val legacy: TokenStorage? = storage,
 ) {
 
     companion object {
@@ -45,18 +52,27 @@ class TokenManager internal constructor(
         @Volatile
         private var instance: TokenManager? = null
 
-        /** The process-wide token store, shared by every Activity and callback. */
+        /**
+         * The process-wide token store, shared by every Activity and callback. Each provider's
+         * state is kept in a preferences file of its own that nothing else writes, so no other
+         * writer, such as the destination list, can ever store a value whose commit failed.
+         */
         fun get(context: Context): TokenManager = instance ?: synchronized(this) {
-            instance ?: TokenManager(openStorage(context.applicationContext), Dispatchers.IO, AndroidTokenLog)
-                .also { instance = it }
+            instance ?: context.applicationContext.let { app ->
+                val shared = openStorage(app, null)
+                TokenManager(openStorage(app, AndroidKeystoreTokenStorage.STATE_PREFERENCES_NAME), Dispatchers.IO, AndroidTokenLog, shared)
+            }.also { instance = it }
         }
 
-        private fun openStorage(context: Context): TokenStorage? =
-            runCatching { AndroidKeystoreTokenStorage(context) }
+        private fun openStorage(context: Context, name: String?): TokenStorage? =
+            runCatching { if (name == null) AndroidKeystoreTokenStorage(context) else AndroidKeystoreTokenStorage(context, name) }
                 .onFailure { Log.e(TAG, "Secure token storage is unavailable", it) }
                 .getOrNull()
 
         private fun stateKey(provider: StreamingProvider) = "$STATE_PREFIX${provider.name}"
+
+        /** Fingerprint of the earlier values a provider's state was moved from (see [loadProvider]). */
+        private fun movedKey(provider: StreamingProvider) = "legacy_moved_${provider.name}"
     }
 
     /**
@@ -92,6 +108,9 @@ class TokenManager internal constructor(
 
     /** Names an earlier version stored, removed with the provider's next commit. */
     private val legacyLeft = mutableMapOf<StreamingProvider, List<String>>()
+
+    /** Fingerprints of earlier values moved into a provider's state, written with its next commit. */
+    private val movedFrom = mutableMapOf<StreamingProvider, String>()
 
     private val _accounts = MutableStateFlow<Map<StreamingProvider, ProviderAccount>>(emptyMap())
     val accounts: StateFlow<Map<StreamingProvider, ProviderAccount>> = _accounts.asStateFlow()
@@ -129,7 +148,8 @@ class TokenManager internal constructor(
      * Runs [block] under the lock every transition holds from its change to the end of its
      * commit, so it runs strictly before or after each transition, never inside one. Sign-in
      * attempts are registered through this, so a Connect is ordered against [saveNewSignIn]'s final
-     * check and commit; it waits for a commit already running, which is one storage write.
+     * check and commit; it waits for a transition already running to finish, including the
+     * writes that recover from a failed commit.
      */
     fun <T> withTransitionsOrdered(block: () -> T): T = synchronized(lock, block)
 
@@ -233,7 +253,7 @@ class TokenManager internal constructor(
         val store = storage ?: return false
         return withContext(ioDispatcher) {
             synchronized(lock) {
-                provider !in unreadable || loadProvider(store, provider, listNames(store))
+                provider !in unreadable || loadProvider(store, provider, legacyNamesNow())
             }
         }
     }
@@ -331,7 +351,8 @@ class TokenManager internal constructor(
 
     /** Every value a commit of [after] writes (see [commit]). Called with [lock] held. */
     private fun encodeWrite(provider: StreamingProvider, after: ProviderState): Map<String, String?> =
-        pendingWrites() + legacyRemovals(provider) + (stateKey(provider) to ProviderStateCodec.encode(after))
+        pendingWrites() + legacyRemovals(provider) + movedFrom[provider]?.let { mapOf(movedKey(provider) to it) }.orEmpty() +
+            (stateKey(provider) to ProviderStateCodec.encode(after))
 
     /**
      * Writes [values], which store [after] in place of [before], together with every uncertain
@@ -353,7 +374,8 @@ class TokenManager internal constructor(
     ): Boolean {
         if (store.writeAll(values)) {
             uncertain.clear()
-            legacyLeft.remove(provider)
+            movedFrom.remove(provider)
+            if (legacy === storage) legacyLeft.remove(provider) else removeLegacyLeft(provider)
             publish(provider, after)
             return true
         }
@@ -371,7 +393,19 @@ class TokenManager internal constructor(
         uncertain.entries.associate { (provider, state) -> stateKey(provider) to ProviderStateCodec.encode(state) }
 
     private fun legacyRemovals(provider: StreamingProvider): Map<String, String?> =
-        legacyLeft[provider].orEmpty().associateWith { null }
+        if (legacy !== storage) emptyMap() else legacyLeft[provider].orEmpty().associateWith { null }
+
+    /**
+     * Removes what an earlier version left in the separate [legacy] file once the state that
+     * replaced it is on disk; kept for the next commit when that fails. Called with [lock] held.
+     */
+    private fun removeLegacyLeft(provider: StreamingProvider) {
+        val names = legacyLeft[provider] ?: return
+        val removed = runCatching { legacy?.removeAll(names) == true }
+            .onFailure { log.error("Failed to remove values an earlier version stored", it) }
+            .getOrDefault(false)
+        if (removed) legacyLeft.remove(provider)
+    }
 
     /** Called with [lock] held, or during construction. */
     private fun publish(provider: StreamingProvider, state: ProviderState) {
@@ -400,12 +434,14 @@ class TokenManager internal constructor(
      */
     private fun loadAll() {
         val store = storage ?: return
-        val names = listNames(store)
+        val names = legacyNamesNow()
         for (provider in StreamingProvider.entries) {
             if (!loadProvider(store, provider, names)) accountsLoadedSuccessfully = false
         }
         log.info("Loaded ${_accounts.value.size} connected accounts")
     }
+
+    private fun legacyNamesNow(): Set<String> = legacy?.let(::listNames).orEmpty()
 
     private fun listNames(store: TokenStorage): Set<String> =
         runCatching { store.names() }
@@ -415,16 +451,32 @@ class TokenManager internal constructor(
     /** Loads the state of [provider] (see [loadAll]); returns false when it cannot be read. */
     private fun loadProvider(store: TokenStorage, provider: StreamingProvider, names: Set<String>): Boolean {
         val loaded = runCatching {
-            val stored = store.read(stateKey(provider))?.let { ProviderStateCodec.decode(provider, it) }
-            val legacy = legacyNames(provider, names)
-            if (legacy.isEmpty()) return@runCatching stored
-            val migrated = migrateLegacy(provider, names) { store.read(it) }
-            legacyLeft[provider] = legacy
+            val old = legacy?.takeIf { it !== store }
+            // A state an earlier version of this build kept in the shared file moves here once.
+            val movedKey = stateKey(provider).takeIf { old != null && it in names }
+            val stored = (store.read(stateKey(provider)) ?: movedKey?.let { old!!.read(it) })
+                ?.let { ProviderStateCodec.decode(provider, it) }
+            val legacyKeys = legacyNames(provider, names)
+            val left = legacyKeys + listOfNotNull(movedKey)
+            if (left.isEmpty()) return@runCatching stored
+            legacyLeft[provider] = left
+            if (legacyKeys.isEmpty()) return@runCatching stored
+            val read: (String) -> String? = { (old ?: store).read(it) }
+            if (old != null) {
+                // Values left in the shared file by a move whose removal did not finish are the
+                // ones its fingerprint names; they are only removed. Others an older build wrote
+                // since are taken in below.
+                val fingerprint = fingerprintOf(legacyKeys, read)
+                if (stored != null && store.read(movedKey(provider)) == fingerprint) return@runCatching stored
+                movedFrom[provider] = fingerprint
+            }
+            val migrated = migrateLegacy(provider, names, read)
             if (stored == null || migrated == null) stored ?: migrated else adoptLegacy(stored, migrated)
         }
         loaded.onFailure {
             unreadable += provider
             legacyLeft.remove(provider)
+            movedFrom.remove(provider)
             log.error("Failed to decrypt the ${provider.displayName} account state", it)
         }
         if (loaded.isSuccess) unreadable -= provider
@@ -449,6 +501,11 @@ class TokenManager internal constructor(
         }
         return state
     }
+
+    private fun fingerprintOf(names: List<String>, read: (String) -> String?): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(names.sorted().joinToString("\n") { "$it=${read(it)}" }.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     private fun adoptedSignInId(account: ProviderAccount): String =
         "adopted-" + MessageDigest.getInstance("SHA-256")

@@ -15,7 +15,9 @@ import kotlin.test.fail
  * of sign-ins (current or superseded, with a Connect registered on another thread inside the save's
  * transition), refreshes, switch changes, Disconnects whose revocation runs while other steps
  * interleave (with Twitch token renewal, and revocations Twitch could not confirm), acknowledged
- * warnings, restarts, unreadable states, and storage failures injected into any write: a failed
+ * warnings, restarts, unreadable states, upgrades from a released build whose account is in the
+ * shared file, the destination list writing the shared file at any point (also while a commit of
+ * the account state fails), and storage failures injected into any write: a failed
  * commit, two failed commits, a thrown write, and a failed commit whose restore throws. After
  * every step it checks the invariants:
  *
@@ -55,8 +57,18 @@ class TokenStoreModelTest {
     private suspend fun TestScope.runSeed(seed: Long, steps: Int) {
         val random = Random(seed)
         var disk = FakeTokenStorage()
-        var tokens = store(disk)
+        // The shared file: values a released build stored, and the destination list's writes.
+        var shared = FakeTokenStorage()
+        val upgradedFrom = if (random.nextBoolean()) StreamingProvider.entries[random.nextInt(2)] else null
+        if (upgradedFrom != null) {
+            val p = upgradedFrom.name
+            shared.writeAll(mapOf("${p}_access_token" to "legacy-a", "${p}_refresh_token" to "legacy-r", "${p}_channel_id" to "legacy-c"))
+            shared = shared.restarted()
+        }
+        var tokens = store(disk, shared)
         val latest = mutableMapOf<StreamingProvider, String?>()
+        // Upgraded from a released build: its account is the account.
+        upgradedFrom?.let { latest[it] = tokens.stateOf(it).active }
         val mayHaveLostAccount = mutableSetOf<StreamingProvider>()
         val everStored = mutableMapOf<String, StreamingProvider>()
         val removed = mutableSetOf<String>()
@@ -73,7 +85,20 @@ class TokenStoreModelTest {
             if (!condition) fail("seed $seed: ${message()}\n" + trace.takeLast(15).joinToString("\n"))
         }
 
+        /** The destination list writes the shared file, which commits all of its memory. */
+        fun externalWrite() {
+            shared.writeAll(mapOf("manual_destinations_v1" to "[${counter}]"))
+        }
+
         fun injectFailure() {
+            if (random.nextInt(4) == 0) {
+                // The destination list writes while a commit of the account state runs.
+                val failing = disk
+                val inner = failing.beforeCommit
+                failing.beforeCommit = { failing.beforeCommit = inner; externalWrite(); inner?.invoke() }
+            }
+            // Removing moved values from the shared file can fail too.
+            if (random.nextInt(6) == 0) shared.commitsToFail = 1
             when (random.nextInt(20)) {
                 0 -> disk.commitsToFail = 1
                 1 -> disk.commitsToFail = 2
@@ -87,6 +112,7 @@ class TokenStoreModelTest {
         }
 
         fun clearFailures() {
+            shared.commitsToFail = 0
             disk.commitsToFail = 0
             disk.writesToThrow = 0
             disk.beforeCommit = null
@@ -222,7 +248,7 @@ class TokenStoreModelTest {
                                 if (kept) {
                                     check(tokens.tokensToRevoke(provider, id) == renewed) { "renewed tokens of $id not kept" }
                                     if (!tokens.hasUncertainState) {
-                                        check(store(disk.restarted()).tokensToRevoke(provider, id) == renewed) {
+                                        check(store(disk.restarted(), shared.restarted()).tokensToRevoke(provider, id) == renewed) {
                                             "renewed tokens of $id not on disk"
                                         }
                                     }
@@ -284,12 +310,13 @@ class TokenStoreModelTest {
                         mayHaveLostAccount += StreamingProvider.entries
                     }
                     disk = disk.restarted()
+                    shared = shared.restarted()
                     if (unreadableSteps == 0 && random.nextInt(5) == 0) {
                         disk.unreadable += "provider_state_${provider.name}"
                         unreadableSteps = 1 + random.nextInt(6)
                         trace += "$step ${provider.name} state unreadable"
                     }
-                    tokens = store(disk)
+                    tokens = store(disk, shared)
                 }
                 else -> {
                     if (unreadableSteps > 0) {
@@ -309,7 +336,8 @@ class TokenStoreModelTest {
 
             val unreadable = disk.unreadable.isNotEmpty()
             // What is stored, read as a restarted process would once it can be read.
-            val readable = store(disk.restarted())
+            if (random.nextInt(5) == 0) externalWrite()
+            val readable = store(disk.restarted(), shared.restarted())
             for (p in StreamingProvider.entries) {
                 val state = tokens.stateOf(p)
                 // 1
@@ -371,8 +399,8 @@ class TokenStoreModelTest {
         }
     }
 
-    private fun TestScope.store(disk: FakeTokenStorage) =
-        TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog)
+    private fun TestScope.store(disk: FakeTokenStorage, shared: FakeTokenStorage) =
+        TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog, shared)
 
     private companion object {
         const val SEEDS = 400

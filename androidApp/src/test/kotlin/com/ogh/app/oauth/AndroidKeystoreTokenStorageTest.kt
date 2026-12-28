@@ -53,6 +53,98 @@ class AndroidKeystoreTokenStorageTest {
         }
     }
 
+    /**
+     * Review comment 5079459939 follow-up (CodeRabbit 5079777039): the account state has a file
+     * of its own, so a destination write that lands while a replacement's commit is failing,
+     * before any rollback, never stores the replacement, also when the process dies right then
+     * or the rollback cannot encrypt. The shared file holds no account state.
+     */
+    @Test
+    fun destinationWriteBeforeRollback_neverStoresTheReplacement() = runTest {
+        for (provider in StreamingProvider.entries) {
+            for (death in listOf(true, false)) {
+                val stateFile = FakePreferences()
+                val sharedFile = FakePreferences()
+                val cipher = FakeCipher()
+                val tokens = TokenManager(
+                    AndroidKeystoreTokenStorage(stateFile, cipher),
+                    StandardTestDispatcher(testScheduler),
+                    SilentTokenLog,
+                    AndroidKeystoreTokenStorage(sharedFile, cipher),
+                )
+                val destinations = AndroidKeystoreTokenStorage(sharedFile, cipher)
+                val earlier = ProviderAccount(provider, "a1", "r1", 1L, channelId = "c1")
+                assertTrue(tokens.saveNewSignIn(earlier))
+                tokens.destinationSwitches().setEnabled(provider, earlier.signInId, false)
+
+                var afterDeath: Pair<FakePreferences, FakePreferences>? = null
+                stateFile.commitsToFail = 1
+                stateFile.onCommit = {
+                    stateFile.onCommit = null
+                    // The destination list is written while the commit fails, before rollback.
+                    destinations.write("manual_destinations_v1", "[]")
+                    if (death) afterDeath = stateFile.restarted() to sharedFile.restarted()
+                    cipher.failing = true
+                }
+                val replacement = ProviderAccount(provider, "a2", "r2", 1L, channelId = "c2")
+                assertFalse(tokens.saveNewSignIn(replacement))
+                cipher.failing = false
+                destinations.write("manual_destinations_v1", "[1]")
+
+                val (state, shared) = afterDeath ?: (stateFile.restarted() to sharedFile.restarted())
+                val restarted = TokenManager(
+                    AndroidKeystoreTokenStorage(state, cipher),
+                    StandardTestDispatcher(testScheduler),
+                    SilentTokenLog,
+                    AndroidKeystoreTokenStorage(shared, cipher),
+                )
+                val label = "${provider.name} death=$death"
+                assertEquals(earlier, restarted.getAccount(provider), label)
+                assertEquals(false, restarted.stateOf(provider).accountSwitch?.enabled, label)
+                assertNull(restarted.tokensToRevoke(provider, replacement.signInId), label)
+                assertTrue(shared.all.keys.none { it.startsWith("provider_state_") }, label)
+            }
+        }
+    }
+
+    /**
+     * The state an earlier build kept in the shared file moves into the account state's own file
+     * once, with the next commit, and is then removed from the shared file; until then it is read
+     * from there, so nothing is lost by a restart in between.
+     */
+    @Test
+    fun stateInTheSharedFile_movesToItsOwnFileOnce() = runTest {
+        val sharedFile = FakePreferences()
+        val cipher = FakeCipher()
+        val oneFile = tokenManager(AndroidKeystoreTokenStorage(sharedFile, cipher))
+        val account = ProviderAccount(StreamingProvider.TWITCH, "a1", "r1", 1L, channelId = "c1")
+        assertTrue(oneFile.saveNewSignIn(account))
+        oneFile.destinationSwitches().setEnabled(StreamingProvider.TWITCH, account.signInId, false)
+
+        val stateFile = FakePreferences()
+        fun open(state: FakePreferences, shared: FakePreferences) = TokenManager(
+            AndroidKeystoreTokenStorage(state, cipher),
+            StandardTestDispatcher(testScheduler),
+            SilentTokenLog,
+            AndroidKeystoreTokenStorage(shared, cipher),
+        )
+        val beforeCommit = open(stateFile.restarted(), sharedFile.restarted())
+        assertEquals(account, beforeCommit.getAccount(StreamingProvider.TWITCH))
+        assertEquals(false, beforeCommit.stateOf(StreamingProvider.TWITCH).accountSwitch?.enabled)
+
+        val moved = open(stateFile, sharedFile)
+        val newer = ProviderAccount(StreamingProvider.YOUTUBE, "y1", "ry1", 1L, channelId = "U1")
+        assertTrue(moved.saveNewSignIn(newer))
+        // The next commit of each provider writes its state here and removes it from the shared file.
+        moved.destinationSwitches().setEnabled(StreamingProvider.TWITCH, account.signInId, false)
+        assertTrue(stateFile.restarted().all.keys.contains("provider_state_TWITCH"))
+        val restarted = open(stateFile.restarted(), sharedFile.restarted())
+        assertEquals(account, restarted.getAccount(StreamingProvider.TWITCH))
+        assertEquals(newer, restarted.getAccount(StreamingProvider.YOUTUBE))
+        assertEquals(false, restarted.stateOf(StreamingProvider.TWITCH).accountSwitch?.enabled)
+        assertTrue(sharedFile.restarted().all.keys.none { it.startsWith("provider_state_") })
+    }
+
     /** A failed commit, of a write or a removal, leaves the previous values in memory. */
     @Test
     fun failedCommit_leavesThePreviousValuesInMemory() {

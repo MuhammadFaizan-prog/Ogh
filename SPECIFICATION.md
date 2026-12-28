@@ -177,12 +177,17 @@ ID, the stored sign-ins, and the destination switch with the sign-in it was set
 for. Each sign-in has its own random ID, kept when channel details are filled in
 or tokens are refreshed, and a status: `ACTIVE` (the account; at most one) or
 `PENDING_REMOVAL` (not usable; its tokens were never revoked, or it was revoked
-and only its record is left). A value is used only once it is on disk. Values
-that earlier versions stored in separate fields are converted into this state on
-startup and removed with the provider's next commit. An account an earlier
-version stored beside an existing state, such as after running an older build in
-between, is taken as a new sign-in, so a switch saved for another sign-in never
-applies to it.
+and only its record is left). A value is used only once it is on disk. These
+values live in a preferences file of their own, `ogh_provider_state_v1`, that
+only the account store writes, so no other writer, such as the destination list
+in the shared file, can store a change whose commit failed. Values that earlier
+versions stored in separate fields of the shared file are converted into this
+state on startup. They move with the provider's next commit, together with a
+fingerprint of what was moved, and are removed from the shared file only after
+that commit. Leftovers of a move whose removal failed match the fingerprint and
+are only removed. An account an earlier version stored beside an existing state,
+such as after running an older build in between, is taken as a new sign-in, so
+a switch saved for another sign-in never applies to it.
 
 **Transitions.** Every change is one transition of the provider's state, owned
 by `TokenManager`: under one lock it applies a pure `reduce(state, event)`,
@@ -199,7 +204,8 @@ each operation touches only the sign-in it captured when it started:
   sign-in, and nothing of it is stored. One pressed after the transition took the
   lock waits for the commit to end and is ordered after it, so the saved sign-in
   is stored and the newer one replaces it when it completes. A press can
-  therefore wait for at most one storage commit. Once a sign-in's revocation
+  therefore wait for the current transition to finish, including the writes
+  that recover from a failed commit. Once a sign-in's revocation
   starts, it is never stored as an account again in that process, and a sign-in
   that is already stored, such as a pending removal, is never accepted again. A
   YouTube sign-in is stored only after its channel lookup succeeds; a Twitch

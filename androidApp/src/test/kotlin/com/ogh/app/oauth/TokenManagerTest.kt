@@ -593,6 +593,59 @@ class TokenManagerTest {
         }
     }
 
+    /**
+     * The account state lives in a file of its own. Values a released build stored in the shared
+     * file move into it with the provider's next commit and are removed from the shared file only
+     * after that, so a restart before or between never loses the account. A move whose removal
+     * fails is finished by the next commit, and the account it moved is never taken again as a
+     * new sign-in. An account an older build stores in the shared file later is a new sign-in.
+     */
+    @Test
+    fun legacyValuesInTheSharedFile_moveOnceWithoutDuplicates() = runTest {
+        val shared = FakeTokenStorage()
+        shared.writeAll(mapOf("TWITCH_access_token" to "a1", "TWITCH_refresh_token" to "r1", "TWITCH_channel_id" to "C1", "manual_destinations_v1" to "[]"))
+        val own = FakeTokenStorage()
+        fun open(state: FakeTokenStorage, old: FakeTokenStorage) =
+            TokenManager(state, StandardTestDispatcher(testScheduler), SilentTokenLog, old)
+
+        val tokens = open(own, shared)
+        val account = assertNotNullAccount(tokens.getAccount(twitch))
+        assertEquals("a1", account.accessToken)
+
+        // The state is written to its own file, and removing the values from the shared file fails.
+        shared.commitsToFail = 1
+        tokens.destinationSwitches().setEnabled(twitch, account.signInId, false)
+        assertTrue("provider_state_TWITCH" in own.restarted().keys())
+        assertTrue("TWITCH_access_token" in shared.restarted().keys())
+        assertTrue("provider_state_TWITCH" !in shared.restarted().keys())
+
+        // Refreshed tokens differ from the values left behind, which still are not a new sign-in.
+        val refreshed = account.copy(accessToken = "a1-refreshed")
+        shared.commitsToFail = 1
+        assertTrue(tokens.replaceIfSameSignIn(refreshed))
+        val restarted = open(own.restarted(), shared.restarted())
+        assertEquals(refreshed, restarted.getAccount(twitch))
+        assertTrue(restarted.pendingRemovalsOf(twitch).isEmpty())
+        assertEquals(false, restarted.stateOf(twitch).accountSwitch?.enabled)
+
+        val ownDisk = own.restarted()
+        val sharedDisk = shared.restarted()
+        val again = open(ownDisk, sharedDisk)
+        again.destinationSwitches().setEnabled(twitch, account.signInId, true)
+        assertEquals(setOf("manual_destinations_v1"), sharedDisk.restarted().keys())
+
+        // An older build signs in again and stores its account in the shared file.
+        sharedDisk.writeAll(mapOf("TWITCH_access_token" to "b1", "TWITCH_channel_id" to "C2"))
+        val upgraded = open(ownDisk.restarted(), sharedDisk.restarted())
+        assertEquals("b1", upgraded.getAccount(twitch)?.accessToken)
+        assertEquals(listOf(account.signInId), upgraded.pendingRemovalsOf(twitch).map { it.signInId })
+    }
+
+    private fun assertNotNullAccount(account: ProviderAccount?): ProviderAccount {
+        assertTrue(account != null)
+        return account!!
+    }
+
     private fun TestScope.tokenManager(disk: FakeTokenStorage) =
         TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog)
 

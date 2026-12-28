@@ -18,17 +18,21 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * Encryption failures are propagated so callers never silently downgrade token storage.
  *
- * Several writers share one preferences file, such as the account store and the destination
- * list, and Android writes the whole in-memory file with each commit. So a change whose commit
- * fails is taken back out of memory, and a later write by another writer never stores it.
+ * Android writes the whole in-memory file with each commit and keeps a change whose commit
+ * failed in memory, so a change whose commit fails is taken back out of memory once the commit
+ * returns. Writers that must never store each other's failed changes use separate files: the
+ * account state has a file of its own (see [TokenManager.get]).
  */
 internal class AndroidKeystoreTokenStorage internal constructor(
     private val preferences: SharedPreferences,
     private val cipher: TokenCipher,
 ) : TokenStorage {
 
-    constructor(context: Context) : this(
-        context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE),
+    constructor(context: Context) : this(context, PREFERENCES_NAME)
+
+    /** Values in the preferences file [name], encrypted with the same Keystore key. */
+    constructor(context: Context, name: String) : this(
+        context.getSharedPreferences(name, Context.MODE_PRIVATE),
         KeystoreTokenCipher(),
     )
 
@@ -87,7 +91,11 @@ internal class AndroidKeystoreTokenStorage internal constructor(
     }
 
     internal companion object {
+        /** Shared by the destination list and the values earlier versions stored for accounts. */
         const val PREFERENCES_NAME = "ogh_oauth_tokens_v2"
+
+        /** Each provider's account state; written only by [TokenManager]. */
+        const val STATE_PREFERENCES_NAME = "ogh_provider_state_v1"
     }
 }
 
