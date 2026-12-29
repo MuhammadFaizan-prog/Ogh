@@ -1419,6 +1419,9 @@ private suspend fun revokeSignIn(
         TokenManager.Revocation.NothingToRevoke, TokenManager.Revocation.HandedOver -> return true
         TokenManager.Revocation.HandOverNotSaved -> throw RevocationNotFinishedException(handOverNotSavedMessage(provider))
         is TokenManager.Revocation.Unconfirmed -> throw RevocationNotFinishedException(revocationUnconfirmedMessage(started.account))
+        // Its outcome is recorded by the Disconnect that started it.
+        TokenManager.Revocation.AlreadyRunning ->
+            throw RevocationNotFinishedException("Removing this ${provider.displayName} sign-in is still in progress.")
         is TokenManager.Revocation.Revoke -> started.tokens
     }
     try {

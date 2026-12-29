@@ -1180,6 +1180,75 @@ class ProviderConnectionFlowTest {
     }
 
     /**
+     * A Twitch Disconnect renews the rejected tokens of the account and keeps them, a new sign-in
+     * of its channel lands, and Disconnect is pressed again before the renewed tokens are revoked.
+     * That second Disconnect, which finishes the earlier sign-in's removal beside the new account,
+     * says the removal is still in progress, makes no request and removes nothing, so the renewed
+     * tokens stay stored for the revocation in flight. Once that revokes them, nothing of the
+     * earlier sign-in is left, and the new account and its destination stay.
+     */
+    @Test
+    fun secondDisconnectDuringATwitchRevocation_keepsTheRenewedTokensUntilItEnds() = flowTest {
+        val provider = StreamingProvider.TWITCH
+        val server = MockWebServer().apply { start() }
+        try {
+            val app = App(twitch = twitchClient(server))
+            val earlier = ProviderAccount(provider, "earlier-access", "earlier-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+            app.connect(provider) { earlier }
+            advanceUntilIdle()
+            assertEquals(earlier, app.tokens.getAccount(provider))
+            val again = ProviderAccount(provider, "again-access", "again-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+            val renewed = earlier.copy(
+                accessToken = "new-access-token",
+                refreshToken = "new-refresh-token",
+                expiresAtMs = 1_000L + 3_600_000L,
+            )
+            server.enqueue(twitchJson(INVALID_TOKEN, 400))
+            server.enqueue(twitchJson(REFRESHED_TOKEN, 200))
+            server.enqueue(MockResponse().setResponseCode(200))
+            // Not used unless a second revocation is made.
+            server.enqueue(MockResponse().setResponseCode(200))
+
+            var requestsAtSecond = -1
+            var storedAtSecond: ProviderAccount? = null
+            app.afterKeep = {
+                app.afterKeep = null
+                app.connect(provider) { again }.join()
+                val requests = server.requestCount
+                assertNotNull(app.disconnect(provider)).join()
+                requestsAtSecond = server.requestCount - requests
+                storedAtSecond = app.tokens.pendingTokensToRevoke(provider, earlier.signInId)
+            }
+            app.disconnect(provider)
+            advanceUntilIdle()
+
+            assertEquals(0, requestsAtSecond)
+            assertEquals(renewed, storedAtSecond)
+            assertEquals(
+                listOf(
+                    "Removing this Twitch sign-in is still in progress.",
+                    "Twitch was connected again during disconnection. The new connection was kept.",
+                ),
+                app.messages.takeLast(2),
+            )
+            assertFalse(app.messages.any { it.startsWith("Disconnected from") || it.startsWith("Finished removing") })
+            assertEquals(
+                listOf(revokeBody(earlier.accessToken), refreshBody(earlier.refreshToken!!), revokeBody("new-access-token")),
+                List(3) { server.takeRequest().body.readUtf8() },
+            )
+            assertEquals(3, server.requestCount)
+            for (now in listOf(app, app.restarted())) {
+                assertEquals(again, now.tokens.getAccount(provider))
+                assertTrue(now.row(provider)!!.enabled)
+                assertNull(now.tokens.tokensToRevoke(provider, earlier.signInId))
+                assertTrue(now.tokens.pendingRemovals.value.isEmpty())
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    /**
      * Review thread 5080381526 (CodeRabbit, 817b7d0): an earlier sign-in is being disconnected
      * beside another connected account, and a new sign-in of its channel completes while that
      * revocation is in flight. The revocation then fails and the handover owed to the new sign-in
@@ -1606,6 +1675,8 @@ class ProviderConnectionFlowTest {
         var beforeKeep: CompletableDeferred<Unit>? = null
         /** Runs right before renewed Twitch tokens are kept. */
         var onKeep: (() -> Unit)? = null
+        /** Runs once renewed Twitch tokens were kept, before they are revoked. */
+        var afterKeep: (suspend () -> Unit)? = null
         /** Runs once a Twitch revocation recorded that it exchanges the refresh token, before it does. */
         var onBeginRenewal: (suspend () -> Unit)? = null
 
@@ -1650,7 +1721,7 @@ class ProviderConnectionFlowTest {
                             keepRotated = { rotated ->
                                 beforeKeep?.await()
                                 onKeep?.invoke()
-                                tokens.retainRotatedTokens(rotated)
+                                tokens.retainRotatedTokens(rotated).also { afterKeep?.invoke() }
                             },
                             beginRenewal = { renewing ->
                                 tokens.beginRenewal(renewing).also { onBeginRenewal?.invoke() }

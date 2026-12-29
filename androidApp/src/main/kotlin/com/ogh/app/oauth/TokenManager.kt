@@ -241,6 +241,8 @@ class TokenManager internal constructor(
      *   revocation of it in flight, so it shares that account's grant and is handed over to it
      *   instead of revoked; when that could not be stored, it must not be revoked either.
      * - [Revocation.Unconfirmed]: its revocation is unconfirmed and not acknowledged; nothing starts.
+     * - [Revocation.AlreadyRunning]: a revocation of [signInId] is in flight; nothing starts and
+     *   nothing is removed.
      * - [Revocation.Revoke]: revoke [Revocation.Revoke.tokens], then record the outcome and call
      *   [revocationEnded], also when it fails or is cancelled.
      *
@@ -273,6 +275,7 @@ class TokenManager internal constructor(
 
     /** The revocation [beginRevocation] starts when no handover is owed. Called with [lock] held. */
     private fun selectForRevocation(provider: StreamingProvider, signInId: String, pendingOnly: Boolean): Revocation {
+        if (signInId in revoking) return Revocation.AlreadyRunning
         val record = stateOf(provider).record(signInId) ?: return Revocation.NothingToRevoke
         if (record.revocationUnconfirmed) return Revocation.Unconfirmed(record.account)
         if (pendingOnly && record.status != SignInStatus.PENDING_REMOVAL) return Revocation.NothingToRevoke
@@ -286,6 +289,7 @@ class TokenManager internal constructor(
         data object NothingToRevoke : Revocation
         data object HandedOver : Revocation
         data object HandOverNotSaved : Revocation
+        data object AlreadyRunning : Revocation
         data class Unconfirmed(val account: ProviderAccount) : Revocation
         data class Revoke(val tokens: ProviderAccount) : Revocation
     }

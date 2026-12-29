@@ -830,9 +830,9 @@ class TokenManagerTest {
             tokens.retireSignIn(earlier.signInId)
             assertTrue(tokens.saveNewSignIn(again), mode)
             assertEquals(SignInStatus.PENDING_REMOVAL, tokens.stateOf(provider).record(earlier.signInId)?.status, mode)
-            // While its revocation is in flight, nothing hands it over: a second Disconnect would
-            // revoke it too.
-            assertEquals(TokenManager.Revocation.Revoke(earlier), tokens.beginRevocation(provider, earlier.signInId, pendingOnly = true), mode)
+            // While its revocation is in flight, nothing hands it over, and a second Disconnect
+            // starts no revocation of it either.
+            assertEquals(TokenManager.Revocation.AlreadyRunning, tokens.beginRevocation(provider, earlier.signInId, pendingOnly = true), mode)
 
             if (cancelled) {
                 // Cancelled before the handover: only Disconnect's finally block runs.
@@ -864,6 +864,49 @@ class TokenManagerTest {
             // Another channel's pending removal is never handed over.
             assertEquals(TokenManager.Revocation.Revoke(other), tokens.beginRevocation(provider, other.signInId, pendingOnly = true), mode)
             tokens.revocationEnded(other.signInId)
+        }
+    }
+
+    /**
+     * A second Disconnect of a sign-in whose revocation is in flight, such as finishing an earlier
+     * sign-in's removal after a new sign-in of its channel landed, starts nothing: it neither
+     * revokes nor removes it, so its record, with the tokens a Twitch revocation renewed, stays for
+     * the revocation that runs. Once that ends, Disconnect decides as before. Both providers.
+     */
+    @Test
+    fun beginRevocation_startsNothingWhileARevocationOfTheSignInIsInFlight() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val first = ProviderAccount(provider, "a1", "r1", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(first), provider.name)
+            assertEquals(TokenManager.Revocation.Revoke(first), tokens.beginRevocation(provider, first.signInId, pendingOnly = false), provider.name)
+            val kept = if (provider == twitch) {
+                // The revocation renewed the consumed tokens and kept them.
+                assertTrue(tokens.beginRenewal(first), provider.name)
+                first.copy(accessToken = "a1-new", refreshToken = "r1-new").also {
+                    assertTrue(tokens.keepRotatedTokens(it), provider.name)
+                }
+            } else {
+                first
+            }
+            val second = ProviderAccount(provider, "a2", "r2", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(second), provider.name)
+            assertEquals(SignInStatus.PENDING_REMOVAL, tokens.stateOf(provider).record(first.signInId)?.status, provider.name)
+
+            for (pendingOnly in listOf(true, false)) {
+                assertEquals(TokenManager.Revocation.AlreadyRunning, tokens.beginRevocation(provider, first.signInId, pendingOnly), provider.name)
+            }
+            for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+                assertEquals(kept, app.pendingTokensToRevoke(provider, first.signInId), provider.name)
+                assertEquals(second, app.getAccount(provider), provider.name)
+            }
+
+            // The revocation fails and hands the sign-in over to the new one of its channel.
+            assertTrue(tokens.handOverAfterRevocation(provider, first.signInId), provider.name)
+            assertNull(tokens.tokensToRevoke(provider, first.signInId), provider.name)
+            assertEquals(TokenManager.Revocation.NothingToRevoke, tokens.beginRevocation(provider, first.signInId, pendingOnly = true), provider.name)
+            assertEquals(second, tokens.getAccount(provider), provider.name)
         }
     }
 

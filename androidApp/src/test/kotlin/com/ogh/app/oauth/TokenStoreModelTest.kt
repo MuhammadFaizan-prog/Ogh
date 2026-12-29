@@ -285,6 +285,9 @@ class TokenStoreModelTest {
                             TokenManager.Revocation.NothingToRevoke -> check(tokens.stateOf(provider).record(id) == null) {
                                 "$id stored but nothing to revoke"
                             }
+                            TokenManager.Revocation.AlreadyRunning -> check(id in revoking) {
+                                "$id reported in flight while no revocation of it is"
+                            }
                             is TokenManager.Revocation.Revoke -> {
                                 val selected = checkNotNull(selectedIn) { "$id revoked without a selection" }
                                 // The tokens revoked are the captured sign-in's own, selected while it

@@ -233,7 +233,8 @@ each operation touches only the sign-in it captured when it started:
   in flight are made in one step under the same lock, so a sign-in of that
   channel commits either before that step (it has taken the sign-in over, and
   nothing is revoked) or after it (it finds the revocation in flight), never in
-  between.
+  between. A Disconnect of a sign-in whose revocation is in flight starts
+  nothing and removes nothing; it reports that the removal is still in progress.
 - Disconnect chooses what to remove when it is pressed, from what is stored then:
   the oldest pending removal while there is one, which leaves the account, its
   destination and its switch alone and does not hold up Go Live, otherwise the
