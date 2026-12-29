@@ -800,6 +800,163 @@ class TokenManagerTest {
         assertEquals(listOf(account.signInId), upgraded.pendingRemovalsOf(twitch).map { it.signInId })
     }
 
+    /**
+     * Review thread 5080381526 (CodeRabbit, 817b7d0): an earlier sign-in's revocation fails while a
+     * new sign-in of its channel took the account over, and the handover owed then is not stored,
+     * because its write fails or the revocation was cancelled before it, with or without a restart
+     * in between. The stored state still owes it: the next Disconnect hands the earlier sign-in
+     * over instead of revoking the grant the account shares, and when that write fails too,
+     * nothing is handed over or revoked. Both providers.
+     */
+    @Test
+    fun owedHandOver_isAppliedInsteadOfARevocation() = runTest {
+        for (provider in StreamingProvider.entries) for (cancelled in listOf(false, true)) for (restart in listOf(false, true)) {
+            val mode = "${provider.name} cancelled=$cancelled restart=$restart"
+            var disk = FakeTokenStorage(undoFailedCommits = true)
+            var tokens = tokenManager(disk)
+            val earlier = ProviderAccount(provider, "a1", "r1", 1L, "streamer", "chan-x")
+            val other = ProviderAccount(provider, "b1", "s1", 1L, "someone_else", "chan-y")
+            val again = ProviderAccount(provider, "a2", "r2", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(earlier), mode)
+            assertTrue(tokens.saveNewSignIn(other), mode)
+
+            // Disconnect of the earlier sign-in starts; the same channel signs in meanwhile.
+            tokens.retireSignIn(earlier.signInId)
+            assertTrue(tokens.saveNewSignIn(again), mode)
+            assertEquals(SignInStatus.PENDING_REMOVAL, tokens.stateOf(provider).record(earlier.signInId)?.status, mode)
+            // While its revocation is in flight, nothing hands it over.
+            assertEquals(TokenManager.HandOver.NOT_OWED, tokens.handOverBeforeRevoking(provider, earlier.signInId), mode)
+
+            if (cancelled) {
+                // Cancelled before the handover: only Disconnect's finally block runs.
+                tokens.revocationEnded(earlier.signInId)
+            } else {
+                // The revocation failed and the handover's write fails.
+                disk.commitsToFail = 1
+                assertFalse(tokens.handOverAfterRevocation(provider, earlier.signInId), mode)
+            }
+            assertEquals(earlier, tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+            if (restart) {
+                disk = disk.restarted()
+                tokens = tokenManager(disk)
+                assertEquals(earlier, tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+            }
+
+            // The next Disconnect: its handover fails to store first, which keeps everything.
+            disk.commitsToFail = 1
+            assertEquals(TokenManager.HandOver.NOT_SAVED, tokens.handOverBeforeRevoking(provider, earlier.signInId), mode)
+            assertEquals(earlier, tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+            assertEquals(earlier, tokenManager(disk.restarted()).pendingTokensToRevoke(provider, earlier.signInId), mode)
+
+            assertEquals(TokenManager.HandOver.HANDED_OVER, tokens.handOverBeforeRevoking(provider, earlier.signInId), mode)
+            for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+                assertNull(app.tokensToRevoke(provider, earlier.signInId), mode)
+                assertEquals(again, app.getAccount(provider), mode)
+                assertEquals(other, app.pendingTokensToRevoke(provider, other.signInId), mode)
+            }
+            // Another channel's pending removal is never handed over.
+            assertEquals(TokenManager.HandOver.NOT_OWED, tokens.handOverBeforeRevoking(provider, other.signInId), mode)
+        }
+    }
+
+    /**
+     * Review thread 5080381526: the guards stay. A same-channel pending removal whose revocation is
+     * unconfirmed keeps its warning, and one whose refresh token a revocation began exchanging
+     * keeps failing closed; neither is handed over before a revocation.
+     */
+    @Test
+    fun owedHandOver_keepsUnconfirmedAndRenewalGuards() = runTest {
+        for (unconfirmed in listOf(false, true)) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val earlier = ProviderAccount(twitch, "a1", "r1", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(earlier))
+            tokens.retireSignIn(earlier.signInId)
+            assertTrue(tokens.beginRenewal(earlier))
+            if (unconfirmed) assertTrue(tokens.markRevocationUnconfirmed(twitch, earlier.signInId))
+            assertTrue(tokens.saveNewSignIn(ProviderAccount(twitch, "a2", "r2", 1L, "streamer", "chan-x")))
+            tokens.revocationEnded(earlier.signInId)
+            for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+                assertEquals(TokenManager.HandOver.NOT_OWED, app.handOverBeforeRevoking(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
+                assertEquals(earlier, app.pendingTokensToRevoke(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
+                assertEquals(unconfirmed, app.revocationUnconfirmed(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
+                assertEquals(!unconfirmed, app.renewalUnconfirmed(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
+            }
+        }
+    }
+
+    /**
+     * Review thread 5080381529 (CodeRabbit, 817b7d0): the account a released build stored in the
+     * shared file, with no channel, is moved into the state's own file, and the first commit fails
+     * and is undone in memory, as Android storage does. The restore writes the move's fingerprint
+     * back with the earlier state, so a restart has one account and no duplicate pending removal
+     * of the same tokens. Both providers.
+     */
+    @Test
+    fun failedCommitDuringTheLegacyMove_restartsWithOneAccount() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val p = provider.name
+            val shared = FakeTokenStorage(undoFailedCommits = true)
+            shared.writeAll(mapOf("${p}_access_token" to "a1", "${p}_refresh_token" to "r1", "manual_destinations_v1" to "[]"))
+            val own = FakeTokenStorage(undoFailedCommits = true)
+            fun open(state: FakeTokenStorage, old: FakeTokenStorage) =
+                TokenManager(state, StandardTestDispatcher(testScheduler), SilentTokenLog, old)
+
+            val tokens = open(own, shared.restarted())
+            val account = assertNotNullAccount(tokens.getAccount(provider))
+            own.commitsToFail = 1
+            assertFailsWith<IOException>(p) { tokens.destinationSwitches().setEnabled(provider, account.signInId, false) }
+
+            for (restarted in listOf(open(own.restarted(), shared.restarted()), open(own.restarted().restarted(), shared.restarted()))) {
+                val state = restarted.stateOf(provider)
+                assertEquals(1, state.signIns.size, "$p ${state.signIns}")
+                assertEquals("a1", restarted.getAccount(provider)?.accessToken, p)
+                assertTrue(restarted.pendingRemovalsOf(provider).isEmpty(), p)
+            }
+            // Once a commit succeeds, the moved values go and a restart still has the one account.
+            val ownDisk = own.restarted()
+            val sharedDisk = shared.restarted()
+            val again = open(ownDisk, sharedDisk)
+            again.destinationSwitches().setEnabled(provider, assertNotNullAccount(again.getAccount(provider)).signInId, true)
+            val last = open(ownDisk.restarted(), sharedDisk.restarted())
+            assertEquals(1, last.stateOf(provider).signIns.size, p)
+            assertEquals(true, last.stateOf(provider).accountSwitch?.enabled, p)
+        }
+    }
+
+    /**
+     * Found by the model test while checking review thread 5080381529: a state holding values
+     * moved from the shared file whose write is uncertain (the commit failed and its restore
+     * threw) is written by the next commit of the other provider, together with the move's
+     * fingerprint, so a restart does not move the same account in a second time.
+     */
+    @Test
+    fun uncertainMovedState_writtenByAnotherProvidersCommit_keepsItsFingerprint() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val p = provider.name
+            val otherProvider = StreamingProvider.entries.first { it != provider }
+            val shared = FakeTokenStorage(undoFailedCommits = true)
+            shared.writeAll(mapOf("${p}_access_token" to "a1", "${p}_refresh_token" to "r1"))
+            val own = FakeTokenStorage(undoFailedCommits = true)
+            fun open(state: FakeTokenStorage, old: FakeTokenStorage) =
+                TokenManager(state, StandardTestDispatcher(testScheduler), SilentTokenLog, old)
+
+            val tokens = open(own, shared.restarted())
+            val account = assertNotNullAccount(tokens.getAccount(provider))
+            own.commitsToFail = 1
+            own.beforeCommit = { own.beforeCommit = null; own.writesToThrow = 1 }
+            assertFailsWith<IOException>(p) { tokens.destinationSwitches().setEnabled(provider, account.signInId, true) }
+            assertTrue(tokens.hasUncertainState, p)
+
+            assertTrue(tokens.saveNewSignIn(ProviderAccount(otherProvider, "o1", "or1", 1L, channelId = "c-other")), p)
+            assertFalse(tokens.hasUncertainState, p)
+            val restarted = open(own.restarted(), shared.restarted())
+            assertEquals(1, restarted.stateOf(provider).signIns.size, "$p ${restarted.stateOf(provider).signIns}")
+            assertEquals("a1", restarted.getAccount(provider)?.accessToken, p)
+            assertTrue(restarted.pendingRemovalsOf(provider).isEmpty(), p)
+        }
+    }
+
     private fun assertNotNullAccount(account: ProviderAccount?): ProviderAccount {
         assertTrue(account != null)
         return account!!

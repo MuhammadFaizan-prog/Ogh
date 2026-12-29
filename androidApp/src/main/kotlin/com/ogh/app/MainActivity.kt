@@ -1369,6 +1369,13 @@ internal fun revocationUnconfirmedNotSavedMessage(account: ProviderAccount): Str
 }
 
 /**
+ * What Disconnect reports when an earlier sign-in of the connected account's channel could not be
+ * handed over to it. Nothing was revoked, since that could end the connected account's access.
+ */
+internal fun handOverNotSavedMessage(provider: StreamingProvider): String =
+    "Could not update the stored ${provider.displayName} sign-ins. Nothing was revoked. Try again."
+
+/**
  * Revokes what the sign-in [signInId] of [provider] left in [tokens]; with [pendingOnly], only
  * tokens a pending removal of it holds. A provider whose stored state could not be read is read
  * again instead. Once revoked, a pending removal of that sign-in beside a newer account goes as
@@ -1379,7 +1386,10 @@ internal fun revocationUnconfirmedNotSavedMessage(account: ProviderAccount): Str
  * cannot be stored, this fails closed: it throws a message that says so, and removes nothing. Once
  * its revocation starts, the sign-in is never stored again as an account, and a new sign-in of its
  * channel leaves its record until the outcome is recorded ([TokenManager.retireSignIn]); a
- * revocation that fails then hands it over ([TokenManager.handOverAfterRevocation]).
+ * revocation that fails then hands it over ([TokenManager.handOverAfterRevocation]). Before any
+ * revocation starts, a pending removal of the connected account's channel is handed over instead
+ * of revoked ([TokenManager.handOverBeforeRevoking]); when that cannot be stored, nothing is
+ * revoked and this throws a message that says so.
  */
 private suspend fun revokeSignIn(
     tokens: TokenManager,
@@ -1400,6 +1410,14 @@ private suspend fun revokeSignIn(
     }
     tokens.tokensToRevoke(provider, signInId)?.takeIf { tokens.revocationUnconfirmed(provider, signInId) }?.let { marked ->
         throw RevocationNotFinishedException(revocationUnconfirmedMessage(marked))
+    }
+    // A pending removal whose channel a newer sign-in took the account over from shares that
+    // account's grant: it is handed over instead of revoked, also when the handover owed after an
+    // earlier revocation failed to store or never ran because that revocation was cancelled.
+    when (tokens.handOverBeforeRevoking(provider, signInId)) {
+        TokenManager.HandOver.HANDED_OVER -> return true
+        TokenManager.HandOver.NOT_SAVED -> throw RevocationNotFinishedException(handOverNotSavedMessage(provider))
+        TokenManager.HandOver.NOT_OWED -> Unit
     }
     val toRevoke = if (pendingOnly) {
         tokens.pendingTokensToRevoke(provider, signInId)

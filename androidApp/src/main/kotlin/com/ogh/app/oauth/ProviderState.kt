@@ -85,11 +85,11 @@ sealed interface ProviderEvent {
      * one grant, which revoking an earlier one could end for the new one too (see
      * [isSameChannel]); an unconfirmed revocation of one goes over to the new sign-in, so it stays
      * until acknowledged. Only a same-channel sign-in whose revocation is in flight is not handed
-     * over: one in [revoking], whose revocation started in this process, or one whose refresh token
-     * a revocation began exchanging ([SignInRecord.renewalStarted], stored, so it holds after a
-     * restart). It stays a pending removal until the outcome of that revocation is recorded, so an
-     * unconfirmed revocation always finds it. A sign-in that is already stored, such as a pending
-     * removal being revoked, is never accepted again.
+     * over: one in [revoking], whose revocation is still running in this process, or one whose
+     * refresh token a revocation began exchanging ([SignInRecord.renewalStarted], stored, so it
+     * holds after a restart). It stays a pending removal until the outcome of that revocation is
+     * recorded, so an unconfirmed revocation always finds it. A sign-in that is already stored,
+     * such as a pending removal being revoked, is never accepted again.
      */
     data class SignedIn(val account: ProviderAccount, val revoking: Set<String> = emptySet()) : ProviderEvent
 
@@ -124,11 +124,14 @@ sealed interface ProviderEvent {
     data class RevocationAcknowledged(val signInId: String) : ProviderEvent
 
     /**
-     * The revocation of the pending removal [signInId] ended without removing it. Should a newer
-     * sign-in of its channel have taken the account over while it was in flight, it is handed over
-     * now, as [SignedIn] would have done without a revocation in flight. Ignored while it is the
-     * account, while its revocation is unconfirmed, while it holds the mark of an exchange whose
-     * renewed tokens may be lost, or when the account is of another channel.
+     * The revocation of the pending removal [signInId] ended without removing it, or a Disconnect
+     * of it is about to revoke it. Should a newer sign-in of its channel have taken the account
+     * over, it is handed over now, as [SignedIn] would have done without a revocation in flight
+     * (see [awaitsHandOver]). Ignored while it is the account, while its revocation is
+     * unconfirmed, while it holds the mark of an exchange whose renewed tokens may be lost, or
+     * when the account is of another channel. A handover whose write failed, or that never ran
+     * because its revocation was cancelled, is therefore still owed by the stored state itself,
+     * and the next Disconnect applies it instead of revoking the grant the account shares.
      */
     data class RevocationEnded(val signInId: String) : ProviderEvent
 
@@ -184,17 +187,12 @@ fun reduce(state: ProviderState, event: ProviderEvent): ProviderState = when (ev
         state.updateRecord(event.signInId) { it.copy(renewalStarted = false, revocationUnconfirmed = true) }
     is ProviderEvent.RevocationAcknowledged ->
         state.updateRecord(event.signInId) { it.copy(renewalStarted = false, revocationUnconfirmed = false) }
-    is ProviderEvent.RevocationEnded -> {
-        val record = state.record(event.signInId)
-        val account = state.account
-        if (record == null || record.status != SignInStatus.PENDING_REMOVAL || record.renewalStarted ||
-            record.revocationUnconfirmed || account == null || !isSameChannel(record.account, account)
-        ) {
+    is ProviderEvent.RevocationEnded ->
+        if (!awaitsHandOver(state, event.signInId)) {
             state
         } else {
             state.copy(signIns = state.signIns.filter { it.signInId != event.signInId })
         }
-    }
     is ProviderEvent.Removed -> {
         val id = event.signInId
         val record = state.record(id)
@@ -208,6 +206,20 @@ fun reduce(state: ProviderState, event: ProviderEvent): ProviderState = when (ev
             )
         }
     }
+}
+
+/**
+ * Whether the pending removal [signInId] belongs to the grant of the account, a newer sign-in of
+ * its channel, and holds nothing that must stay: no unconfirmed revocation and no mark of an
+ * exchange whose renewed tokens may be lost. Such a sign-in is handed over to the account
+ * ([ProviderEvent.RevocationEnded]) and never revoked, since revoking it could end the account's
+ * grant too. Whether its revocation is in flight is not stored, so callers check that themselves.
+ */
+fun awaitsHandOver(state: ProviderState, signInId: String): Boolean {
+    val record = state.record(signInId) ?: return false
+    val account = state.account ?: return false
+    return record.status == SignInStatus.PENDING_REMOVAL && !record.renewalStarted &&
+        !record.revocationUnconfirmed && isSameChannel(record.account, account)
 }
 
 /**

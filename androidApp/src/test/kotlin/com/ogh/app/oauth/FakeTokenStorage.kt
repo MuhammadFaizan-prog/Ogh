@@ -5,7 +5,14 @@ package com.ogh.app.oauth
  * commit then fails, and each successful commit writes the whole in-memory state to disk.
  * [restarted] is a new process reading only what reached disk.
  */
-internal class FakeTokenStorage(onDisk: Map<String, String> = emptyMap()) : TokenStorage {
+internal class FakeTokenStorage(
+    onDisk: Map<String, String> = emptyMap(),
+    /**
+     * Puts the previous values of a failed write back in memory, as [AndroidKeystoreTokenStorage]
+     * does, instead of leaving them there for the next commit.
+     */
+    val undoFailedCommits: Boolean = false,
+) : TokenStorage {
     private val disk = onDisk.toMutableMap()
     private val memory = onDisk.toMutableMap()
     var failEncryption = false
@@ -16,7 +23,7 @@ internal class FakeTokenStorage(onDisk: Map<String, String> = emptyMap()) : Toke
     /** Names whose value cannot be decrypted, so reading them throws. */
     val unreadable = mutableSetOf<String>()
 
-    fun restarted() = FakeTokenStorage(disk)
+    fun restarted() = FakeTokenStorage(disk, undoFailedCommits)
 
     fun keys(): Set<String> = disk.keys
 
@@ -29,10 +36,21 @@ internal class FakeTokenStorage(onDisk: Map<String, String> = emptyMap()) : Toke
             writesToThrow -= 1
             throw IllegalStateException("Test encryption error")
         }
+        return commitOrUndo(values)
+    }
+
+    private fun commitOrUndo(values: Map<String, String?>): Boolean {
+        val previous = values.keys.associateWith { memory[it] }
+        apply(values)
+        val committed = commit()
+        if (!committed && undoFailedCommits) apply(previous)
+        return committed
+    }
+
+    private fun apply(values: Map<String, String?>) {
         for ((name, value) in values) {
             if (value == null) memory.remove(name) else memory[name] = value
         }
-        return commit()
     }
 
     override fun read(name: String): String? {
@@ -54,10 +72,7 @@ internal class FakeTokenStorage(onDisk: Map<String, String> = emptyMap()) : Toke
         }
     }
 
-    override fun removeAll(names: List<String>): Boolean {
-        names.forEach(memory::remove)
-        return commit()
-    }
+    override fun removeAll(names: List<String>): Boolean = commitOrUndo(names.associateWith { null })
 
     private fun commit(): Boolean {
         beforeCommit?.invoke()

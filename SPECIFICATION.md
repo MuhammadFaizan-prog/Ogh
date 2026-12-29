@@ -218,13 +218,17 @@ each operation touches only the sign-in it captured when it started:
   sign-in of the same channel, the account or a pending removal, is handed over
   and removed without revocation, since they belong to one grant and revoking an
   earlier one could end it for the new one. The exception is a same-channel
-  sign-in whose revocation is in flight: one whose revocation started in this
-  process, or whose Twitch refresh token a revocation began exchanging (that mark
-  is stored, so it holds after a restart). It stays a pending removal until the
-  outcome of that revocation is recorded, so an unconfirmed revocation is always
-  stored for it, and renewed tokens of it are kept and revoked. A revocation that
+  sign-in whose revocation is in flight: one whose revocation is still running in
+  this process, or whose Twitch refresh token a revocation began exchanging (that
+  mark is stored, so it holds after a restart). It stays a pending removal until
+  the outcome of that revocation is recorded, so an unconfirmed revocation is
+  always stored for it, and renewed tokens of it are kept and revoked. A revocation that
   ends without removing it or marking it unconfirmed hands it over then, unless an
-  exchange of its refresh token may have lost renewed tokens.
+  exchange of its refresh token may have lost renewed tokens. When that handover
+  cannot be stored, or never runs because the revocation was cancelled, the
+  stored state still owes it: the next Disconnect of that sign-in hands it over
+  instead of revoking it, and when that cannot be stored either, it revokes
+  nothing and says so.
 - Disconnect chooses what to remove when it is pressed, from what is stored then:
   the oldest pending removal while there is one, which leaves the account, its
   destination and its switch alone and does not hold up Go Live, otherwise the
@@ -256,9 +260,9 @@ each operation touches only the sign-in it captured when it started:
   acknowledging it clears only that sign-in's mark. Until then, Disconnect of that
   sign-in reports it again without calling Twitch, and it never reports success or
   removes the sign-in. After acknowledgement, the next Disconnect finishes. A new
-  sign-in of the same channel takes the warning over with the account, unless the
-  revocation of the marked sign-in started in this process, which keeps it as a
-  pending removal with its own warning.
+  sign-in of the same channel takes the warning over with the account, unless that
+  sign-in was accepted while the revocation of the marked sign-in was still in
+  flight, which keeps the marked sign-in as a pending removal with its own warning.
 - Go Live uses only the sign-in each enabled provider destination showed when
   preparation began, and checks again when capture is handed the endpoints those
   sign-ins produced; a sign-in that replaced one fails the whole preparation and

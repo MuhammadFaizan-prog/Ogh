@@ -65,13 +65,18 @@ class TokenStoreModelTest {
 
     private suspend fun TestScope.runSeed(seed: Long, steps: Int) {
         val random = Random(seed)
-        var disk = FakeTokenStorage()
+        // Android storage puts a failed write's previous values back in memory; the memory-first
+        // storage leaves them for the next commit. Both are run.
+        val undo = random.nextBoolean()
+        var disk = FakeTokenStorage(undoFailedCommits = undo)
         // The shared file: values a released build stored, and the destination list's writes.
-        var shared = FakeTokenStorage()
+        var shared = FakeTokenStorage(undoFailedCommits = undo)
         val upgradedFrom = if (random.nextBoolean()) StreamingProvider.entries[random.nextInt(2)] else null
         if (upgradedFrom != null) {
             val p = upgradedFrom.name
-            shared.writeAll(mapOf("${p}_access_token" to "legacy-a", "${p}_refresh_token" to "legacy-r", "${p}_channel_id" to "legacy-c"))
+            // A released build's account may have no channel stored.
+            val channel = if (random.nextBoolean()) mapOf("${p}_channel_id" to "legacy-c") else emptyMap()
+            shared.writeAll(mapOf("${p}_access_token" to "legacy-a", "${p}_refresh_token" to "legacy-r") + channel)
             shared = shared.restarted()
         }
         var tokens = store(disk, shared)
@@ -221,7 +226,28 @@ class TokenStoreModelTest {
                 in 45..59 -> {
                     // Disconnect pressed: the sign-in to remove is captured now.
                     val target = removalTarget(tokens.stateOf(provider))
-                    if (target != null && inFlight.none { it.provider == provider }) {
+                    // A pending removal of the account's channel is handed over, not revoked.
+                    val handOver = if (target != null && inFlight.none { it.provider == provider }) {
+                        val owed = awaitsHandOver(tokens.stateOf(provider), target.signInId)
+                        injectFailure()
+                        val result = tokens.handOverBeforeRevoking(provider, target.signInId)
+                        clearFailures()
+                        trace += "$step disconnect ${provider.name} ${target.signInId} handover owed=$owed $result"
+                        check((result == TokenManager.HandOver.NOT_OWED) == !owed) { "handover of ${target.signInId} owed=$owed: $result" }
+                        if (result == TokenManager.HandOver.HANDED_OVER) {
+                            check(tokens.stateOf(provider).record(target.signInId) == null) { "${target.signInId} not handed over" }
+                            removed += target.signInId
+                            failClosed -= target.signInId
+                        } else if (result == TokenManager.HandOver.NOT_SAVED && !tokens.hasUncertainState) {
+                            check(tokens.stateOf(provider).record(target.signInId) != null) { "${target.signInId} dropped by a failed handover" }
+                        }
+                        result
+                    } else {
+                        null
+                    }
+                    if (target != null && handOver == TokenManager.HandOver.NOT_OWED) {
+                        // A revocation never starts for a sign-in that shares the account's grant.
+                        check(!awaitsHandOver(tokens.stateOf(provider), target.signInId)) { "revoking ${target.signInId}, which shares the account's grant" }
                         // The revocation starts now, and sometimes already exchanges the Twitch
                         // refresh token, so sign-ins of its channel can land while it is in flight.
                         tokens.retireSignIn(target.signInId)
@@ -301,15 +327,18 @@ class TokenStoreModelTest {
                                 val expected = record != null && record.status == SignInStatus.PENDING_REMOVAL &&
                                     !record.renewalStarted && !record.revocationUnconfirmed &&
                                     account != null && isSameChannel(record.account, account)
+                                // Sometimes the revocation is cancelled before the handover runs;
+                                // the next Disconnect then owes it (checked above).
+                                val cancelled = random.nextInt(4) == 0
                                 injectFailure()
-                                val handed = tokens.handOverAfterRevocation(provider, id)
+                                val handed = !cancelled && tokens.handOverAfterRevocation(provider, id)
                                 clearFailures()
                                 val gone = tokens.stateOf(provider).record(id) == null
                                 if (handed && !tokens.hasUncertainState) {
                                     check(gone == expected) { "revocation of $id ended: handed over $gone, expected $expected" }
                                 }
                                 if (gone && record != null) removed += id
-                                trace += "$step ${provider.name} $id revocation ended, handed over=$gone"
+                                trace += "$step ${provider.name} $id revocation ended, cancelled=$cancelled handed over=$gone"
                             }
                             false
                         } else {
@@ -473,7 +502,7 @@ class TokenStoreModelTest {
     private companion object {
         const val SEEDS = 400
         const val STEPS = 80
-        val REGRESSION_SEEDS = longArrayOf()
+        val REGRESSION_SEEDS = longArrayOf(363L)
     }
 
     /** Waits until [thread] blocks on a monitor or ends, and returns which. */

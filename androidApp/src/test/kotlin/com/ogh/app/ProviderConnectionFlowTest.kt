@@ -1080,7 +1080,8 @@ class ProviderConnectionFlowTest {
      * channel completes before or after that revocation finishes. When Twitch cannot confirm the
      * revocation and the new sign-in completed while it was in flight, the warning is stored for
      * that sign-in, named by its account, and shown again after a restart, beside the new account;
-     * once acknowledged, the next Disconnect finishes it and keeps the new account. When the new
+     * once acknowledged, the next Disconnect hands it over to the new account without calling
+     * Twitch (review thread 5080381526), which could end the grant they share. When the new
      * sign-in completed after the outcome was recorded, it takes the earlier sign-in over with its
      * warning, as before. When the revocation succeeds, its renewed tokens are kept, revoked,
      * and nothing of the earlier sign-in is left. The new account and its destination stay.
@@ -1159,17 +1160,88 @@ class ProviderConnectionFlowTest {
                 assertEquals(earlier, app.tokens.tokensToRevoke(provider, earlier.signInId), mode)
 
                 assertTrue(app.tokens.acknowledgeUnconfirmedRevocation(provider, earlier.signInId), mode)
-                server.enqueue(twitchJson(INVALID_TOKEN, 400))
-                server.enqueue(twitchJson(INVALID_REFRESH_TOKEN, 400))
+                // Acknowledged, it is a pending removal of the connected account's channel, so the
+                // next Disconnect hands it over to that account without calling Twitch, which
+                // could end the grant they share (review thread 5080381526).
+                val requests = server.requestCount
                 app.disconnect(provider)
                 advanceUntilIdle()
-                repeat(2) { server.takeRequest() }
+                assertEquals(requests, server.requestCount, mode)
                 assertEquals("Finished removing an earlier Twitch sign-in", app.messages.last(), mode)
                 assertEquals(again, app.tokens.getAccount(provider), mode)
                 assertTrue(app.row(provider)!!.enabled, mode)
                 assertNull(app.restarted().tokens.tokensToRevoke(provider, earlier.signInId), mode)
             } finally {
                 server.shutdown()
+            }
+        }
+    }
+
+    /**
+     * Review thread 5080381526 (CodeRabbit, 817b7d0): an earlier sign-in is being disconnected
+     * beside another connected account, and a new sign-in of its channel completes while that
+     * revocation is in flight. The revocation then fails and the handover owed to the new sign-in
+     * is not stored, because its write fails or because the Disconnect is cancelled before it, with
+     * or without a restart in between. The next Disconnect hands the earlier sign-in over instead
+     * of revoking it, so no revocation request is made for the grant the new account shares; when
+     * that write fails too, it revokes nothing, keeps everything and says so. The new account,
+     * its destination and the other pending removal stay. Both providers.
+     */
+    @Test
+    fun owedHandOverAfterAFailedOrCancelledRevocation_isRetriedInsteadOfRevoking() = flowTest {
+        for (provider in StreamingProvider.entries) for (cancelled in listOf(false, true)) for (restart in listOf(false, true)) {
+            val mode = "${provider.name} cancelled=$cancelled restart=$restart"
+            var app = App()
+            val earlier = ProviderAccount(provider, "earlier-access", "earlier-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+            app.connect(provider) { earlier }
+            advanceUntilIdle()
+            val other = app.signIn(provider)
+            assertEquals(listOf(earlier.signInId), app.tokens.pendingRemovalsOf(provider).map { it.signInId }, mode)
+
+            val gate = CompletableDeferred<Boolean>()
+            app.revocation = gate
+            val disconnecting = assertNotNull(app.disconnect(provider), mode)
+            advanceUntilIdle()
+            assertEquals(listOf(earlier), app.revoked, mode)
+            val again = ProviderAccount(provider, "again-access", "again-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+            app.connect(provider) { again }
+            advanceUntilIdle()
+            assertEquals(again, app.tokens.getAccount(provider), mode)
+            assertEquals(earlier, app.tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+
+            if (cancelled) {
+                disconnecting.cancel()
+            } else {
+                // The revocation fails, and storing the handover fails.
+                app.disk.commitsToFail = 1
+                gate.complete(false)
+            }
+            advanceUntilIdle()
+            assertEquals(earlier, app.tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+            if (restart) app = app.restarted()
+            assertEquals(again, app.tokens.getAccount(provider), mode)
+            assertEquals(earlier, app.tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+
+            // The next Disconnect would revoke successfully; its handover's write fails first.
+            app.revoked.clear()
+            app.revocation = null
+            app.disk.commitsToFail = 1
+            app.disconnect(provider)
+            advanceUntilIdle()
+            assertTrue(app.revoked.isEmpty(), "$mode revoked ${app.revoked}")
+            assertEquals(handOverNotSavedMessage(provider), app.messages.last(), mode)
+            assertEquals(earlier, app.tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+            assertEquals(earlier, app.restarted().tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
+
+            app.disconnect(provider)
+            advanceUntilIdle()
+            assertTrue(app.revoked.isEmpty(), "$mode revoked ${app.revoked}")
+            assertEquals("Finished removing an earlier ${provider.displayName} sign-in", app.messages.last(), mode)
+            for (now in listOf(app, app.restarted())) {
+                assertNull(now.tokens.tokensToRevoke(provider, earlier.signInId), mode)
+                assertEquals(again, now.tokens.getAccount(provider), mode)
+                assertTrue(now.row(provider)!!.enabled, mode)
+                assertEquals(other, now.tokens.pendingTokensToRevoke(provider, other.signInId), mode)
             }
         }
     }

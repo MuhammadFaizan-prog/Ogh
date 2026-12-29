@@ -205,14 +205,39 @@ class TokenManager internal constructor(
     /**
      * The revocation of the pending removal [signInId] ended without removing it. When a newer
      * sign-in of its channel took the account over while it was in flight, it is handed over to
-     * that sign-in now (see [ProviderEvent.RevocationEnded]), so a later Disconnect never revokes
-     * the grant they share. Returns false when that could not be stored, which leaves it a pending
-     * removal.
+     * that sign-in now (see [ProviderEvent.RevocationEnded]). Returns false when that could not be
+     * stored, which leaves it a pending removal; the handover is then still owed, and
+     * [handOverBeforeRevoking] applies it on the next Disconnect instead of revoking it.
      */
     suspend fun handOverAfterRevocation(provider: StreamingProvider, signInId: String): Boolean {
         revocationEnded(signInId)
         return transition(provider) { reduce(it, ProviderEvent.RevocationEnded(signInId)) }
     }
+
+    /**
+     * Run before a Disconnect revokes the sign-in [signInId] of [provider]. When it is a pending
+     * removal that a newer sign-in of its channel took the account over from ([awaitsHandOver]),
+     * and no revocation of it is in flight, it is handed over to that account instead, so its
+     * revocation never ends the grant they share: [HandOver.HANDED_OVER] once that is stored,
+     * [HandOver.NOT_SAVED] when it could not be, in which case it must not be revoked either.
+     * [HandOver.NOT_OWED] otherwise, such as while it holds an unconfirmed revocation or the mark
+     * of an exchange whose renewed tokens may be lost; those guards stay with it.
+     */
+    suspend fun handOverBeforeRevoking(provider: StreamingProvider, signInId: String): HandOver {
+        var owed = false
+        val stored = transition(provider) { state ->
+            owed = signInId !in revoking && awaitsHandOver(state, signInId)
+            if (owed) reduce(state, ProviderEvent.RevocationEnded(signInId)) else null
+        }
+        return when {
+            !owed -> HandOver.NOT_OWED
+            stored && stateOf(provider).record(signInId) == null -> HandOver.HANDED_OVER
+            else -> HandOver.NOT_SAVED
+        }
+    }
+
+    /** What [handOverBeforeRevoking] did. */
+    enum class HandOver { NOT_OWED, HANDED_OVER, NOT_SAVED }
 
     /**
      * Saves refreshed tokens of [updated] only while its sign-in is still the stored one, so a
@@ -422,7 +447,11 @@ class TokenManager internal constructor(
             publish(provider, after)
             return true
         }
-        val restored = runCatching { store.writeAll(mapOf(stateKey(provider) to ProviderStateCodec.encode(before))) }
+        // The fingerprint of moved values was part of the failed write, and a failed write is
+        // undone in memory; written back with [before], so a restart never moves them again.
+        val restoredValues = mapOf(stateKey(provider) to ProviderStateCodec.encode(before)) +
+            movedFrom[provider]?.let { mapOf(movedKey(provider) to it) }.orEmpty()
+        val restored = runCatching { store.writeAll(restoredValues) }
         if (restored.isFailure) {
             log.error("Failed to restore the ${provider.displayName} account state", restored.exceptionOrNull()!!)
             val safe = uncertainOf(before, after)
@@ -432,8 +461,15 @@ class TokenManager internal constructor(
         return false
     }
 
+    /**
+     * Every uncertain state, each with the fingerprint of values moved into it, since a state
+     * holding moved values must never reach disk without it (see [loadProvider]).
+     */
     private fun pendingWrites(): Map<String, String?> =
-        uncertain.entries.associate { (provider, state) -> stateKey(provider) to ProviderStateCodec.encode(state) }
+        uncertain.entries.fold(emptyMap()) { values, (provider, state) ->
+            values + (stateKey(provider) to ProviderStateCodec.encode(state)) +
+                movedFrom[provider]?.let { mapOf(movedKey(provider) to it) }.orEmpty()
+        }
 
     private fun legacyRemovals(provider: StreamingProvider): Map<String, String?> =
         if (legacy !== storage) emptyMap() else legacyLeft[provider].orEmpty().associateWith { null }
