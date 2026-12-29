@@ -7,6 +7,7 @@ import com.ogh.app.data.ProviderDestinationSettings
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.UnconfirmedRevocation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,6 +99,13 @@ class TokenManager internal constructor(
     @Volatile
     internal var afterChange: (StreamingProvider) -> Unit = {}
 
+    /**
+     * Runs in [beginRevocation] after it selected the tokens to revoke, before it records that the
+     * revocation started, with the lock held. Lets tests act inside that window.
+     */
+    @Volatile
+    internal var afterRevocationSelected: (StreamingProvider, String) -> Unit = { _, _ -> }
+
     /** A partial read must not be interpreted as evidence of disconnection. */
     var accountsLoadedSuccessfully: Boolean = storage != null
         private set
@@ -184,13 +192,17 @@ class TokenManager internal constructor(
     /**
      * Records that a revocation of the sign-in [signInId] starts, so it is never stored again as
      * an account in this process, even after its record is removed, and a new sign-in of its
-     * channel does not take its record over while its outcome is not recorded.
+     * channel does not take its record over while its outcome is not recorded. Disconnect does
+     * this through [beginRevocation], in the same locked step that selects the tokens it revokes.
      */
-    fun retireSignIn(signInId: String) {
-        synchronized(lock) {
-            retired += signInId
-            revoking += signInId
-        }
+    internal fun retireSignIn(signInId: String) {
+        synchronized(lock) { markRevoking(signInId) }
+    }
+
+    /** Called with [lock] held. */
+    private fun markRevoking(signInId: String) {
+        retired += signInId
+        revoking += signInId
     }
 
     /**
@@ -207,7 +219,7 @@ class TokenManager internal constructor(
      * sign-in of its channel took the account over while it was in flight, it is handed over to
      * that sign-in now (see [ProviderEvent.RevocationEnded]). Returns false when that could not be
      * stored, which leaves it a pending removal; the handover is then still owed, and
-     * [handOverBeforeRevoking] applies it on the next Disconnect instead of revoking it.
+     * [beginRevocation] applies it on the next Disconnect instead of revoking it.
      */
     suspend fun handOverAfterRevocation(provider: StreamingProvider, signInId: String): Boolean {
         revocationEnded(signInId)
@@ -215,29 +227,68 @@ class TokenManager internal constructor(
     }
 
     /**
-     * Run before a Disconnect revokes the sign-in [signInId] of [provider]. When it is a pending
-     * removal that a newer sign-in of its channel took the account over from ([awaitsHandOver]),
-     * and no revocation of it is in flight, it is handed over to that account instead, so its
-     * revocation never ends the grant they share: [HandOver.HANDED_OVER] once that is stored,
-     * [HandOver.NOT_SAVED] when it could not be, in which case it must not be revoked either.
-     * [HandOver.NOT_OWED] otherwise, such as while it holds an unconfirmed revocation or the mark
-     * of an exchange whose renewed tokens may be lost; those guards stay with it.
+     * Starts a Disconnect's revocation of the sign-in [signInId] of [provider]: decides what it
+     * does and, when that is a revocation, selects the tokens it revokes and records that it
+     * started ([retireSignIn]), all in one transition under the lock that every sign-in commit
+     * holds, so no sign-in of its channel can commit between the decision, the selection and the
+     * record. A sign-in committed before this has already taken the record over, or finds it
+     * revoking after it. With [pendingOnly], only a pending removal is revoked, never the account.
+     *
+     * - [Revocation.NothingToRevoke]: nothing of [signInId] is stored (with [pendingOnly]: not as a
+     *   pending removal), such as one a newer sign-in of its channel took over.
+     * - [Revocation.HandedOver] / [Revocation.HandOverNotSaved]: it is a pending removal that a
+     *   newer sign-in of its channel took the account over from ([awaitsHandOver]), with no
+     *   revocation of it in flight, so it shares that account's grant and is handed over to it
+     *   instead of revoked; when that could not be stored, it must not be revoked either.
+     * - [Revocation.Unconfirmed]: its revocation is unconfirmed and not acknowledged; nothing starts.
+     * - [Revocation.Revoke]: revoke [Revocation.Revoke.tokens], then record the outcome and call
+     *   [revocationEnded], also when it fails or is cancelled.
+     *
+     * Network work never runs here. Should the caller be cancelled as this returns a
+     * [Revocation.Revoke], its revocation is recorded as ended before the cancellation is rethrown.
      */
-    suspend fun handOverBeforeRevoking(provider: StreamingProvider, signInId: String): HandOver {
+    suspend fun beginRevocation(provider: StreamingProvider, signInId: String, pendingOnly: Boolean): Revocation {
         var owed = false
-        val stored = transition(provider) { state ->
-            owed = signInId !in revoking && awaitsHandOver(state, signInId)
-            if (owed) reduce(state, ProviderEvent.RevocationEnded(signInId)) else null
+        var started: Revocation = Revocation.NothingToRevoke
+        try {
+            transition(
+                provider,
+                whileLocked = { stored ->
+                    started = when {
+                        !owed -> selectForRevocation(provider, signInId, pendingOnly)
+                        stored && stateOf(provider).record(signInId) == null -> Revocation.HandedOver
+                        else -> Revocation.HandOverNotSaved
+                    }
+                },
+            ) { state ->
+                owed = signInId !in revoking && awaitsHandOver(state, signInId)
+                if (owed) reduce(state, ProviderEvent.RevocationEnded(signInId)) else null
+            }
+        } catch (e: CancellationException) {
+            if (started is Revocation.Revoke) revocationEnded(signInId)
+            throw e
         }
-        return when {
-            !owed -> HandOver.NOT_OWED
-            stored && stateOf(provider).record(signInId) == null -> HandOver.HANDED_OVER
-            else -> HandOver.NOT_SAVED
-        }
+        return started
     }
 
-    /** What [handOverBeforeRevoking] did. */
-    enum class HandOver { NOT_OWED, HANDED_OVER, NOT_SAVED }
+    /** The revocation [beginRevocation] starts when no handover is owed. Called with [lock] held. */
+    private fun selectForRevocation(provider: StreamingProvider, signInId: String, pendingOnly: Boolean): Revocation {
+        val record = stateOf(provider).record(signInId) ?: return Revocation.NothingToRevoke
+        if (record.revocationUnconfirmed) return Revocation.Unconfirmed(record.account)
+        if (pendingOnly && record.status != SignInStatus.PENDING_REMOVAL) return Revocation.NothingToRevoke
+        afterRevocationSelected(provider, signInId)
+        markRevoking(signInId)
+        return Revocation.Revoke(record.account)
+    }
+
+    /** What [beginRevocation] started. */
+    sealed interface Revocation {
+        data object NothingToRevoke : Revocation
+        data object HandedOver : Revocation
+        data object HandOverNotSaved : Revocation
+        data class Unconfirmed(val account: ProviderAccount) : Revocation
+        data class Revoke(val tokens: ProviderAccount) : Revocation
+    }
 
     /**
      * Saves refreshed tokens of [updated] only while its sign-in is still the stored one, so a
@@ -396,25 +447,34 @@ class TokenManager internal constructor(
     private suspend fun transition(
         provider: StreamingProvider,
         finalCheck: () -> Boolean = { true },
+        whileLocked: (stored: Boolean) -> Unit = {},
         change: (ProviderState) -> ProviderState?,
     ): Boolean {
         val store = storage ?: return false
         return withContext(ioDispatcher) {
-            synchronized(lock) {
-                if (provider in unreadable) return@synchronized false
-                val before = stateOf(provider)
-                val after = change(before) ?: return@synchronized false
-                val unchanged = after == before && provider !in uncertain && provider !in legacyLeft
-                if (!unchanged) check(after.isConsistent()) { "Inconsistent ${provider.displayName} state" }
-                val values = if (unchanged) null else runCatching { encodeWrite(provider, after) }
-                afterChange(provider)
-                if (!finalCheck()) return@synchronized false
-                if (values == null) return@synchronized true
-                runCatching { commit(store, provider, before, after, values.getOrThrow()) }
-                    .onFailure { log.error("Failed to update secure account storage", it) }
-                    .getOrDefault(false)
-            }
+            synchronized(lock) { transitionLocked(store, provider, finalCheck, change).also(whileLocked) }
         }
+    }
+
+    /** The body of [transition]. Called with [lock] held. */
+    private fun transitionLocked(
+        store: TokenStorage,
+        provider: StreamingProvider,
+        finalCheck: () -> Boolean,
+        change: (ProviderState) -> ProviderState?,
+    ): Boolean {
+        if (provider in unreadable) return false
+        val before = stateOf(provider)
+        val after = change(before) ?: return false
+        val unchanged = after == before && provider !in uncertain && provider !in legacyLeft
+        if (!unchanged) check(after.isConsistent()) { "Inconsistent ${provider.displayName} state" }
+        val values = if (unchanged) null else runCatching { encodeWrite(provider, after) }
+        afterChange(provider)
+        if (!finalCheck()) return false
+        if (values == null) return true
+        return runCatching { commit(store, provider, before, after, values.getOrThrow()) }
+            .onFailure { log.error("Failed to update secure account storage", it) }
+            .getOrDefault(false)
     }
 
     /** Every value a commit of [after] writes (see [commit]). Called with [lock] held. */

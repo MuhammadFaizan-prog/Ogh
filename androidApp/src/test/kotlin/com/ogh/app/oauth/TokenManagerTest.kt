@@ -4,9 +4,15 @@ import com.ogh.app.data.ProviderChoice
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.UnconfirmedRevocation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 import java.io.IOException
@@ -824,8 +830,9 @@ class TokenManagerTest {
             tokens.retireSignIn(earlier.signInId)
             assertTrue(tokens.saveNewSignIn(again), mode)
             assertEquals(SignInStatus.PENDING_REMOVAL, tokens.stateOf(provider).record(earlier.signInId)?.status, mode)
-            // While its revocation is in flight, nothing hands it over.
-            assertEquals(TokenManager.HandOver.NOT_OWED, tokens.handOverBeforeRevoking(provider, earlier.signInId), mode)
+            // While its revocation is in flight, nothing hands it over: a second Disconnect would
+            // revoke it too.
+            assertEquals(TokenManager.Revocation.Revoke(earlier), tokens.beginRevocation(provider, earlier.signInId, pendingOnly = true), mode)
 
             if (cancelled) {
                 // Cancelled before the handover: only Disconnect's finally block runs.
@@ -844,18 +851,19 @@ class TokenManagerTest {
 
             // The next Disconnect: its handover fails to store first, which keeps everything.
             disk.commitsToFail = 1
-            assertEquals(TokenManager.HandOver.NOT_SAVED, tokens.handOverBeforeRevoking(provider, earlier.signInId), mode)
+            assertEquals(TokenManager.Revocation.HandOverNotSaved, tokens.beginRevocation(provider, earlier.signInId, pendingOnly = true), mode)
             assertEquals(earlier, tokens.pendingTokensToRevoke(provider, earlier.signInId), mode)
             assertEquals(earlier, tokenManager(disk.restarted()).pendingTokensToRevoke(provider, earlier.signInId), mode)
 
-            assertEquals(TokenManager.HandOver.HANDED_OVER, tokens.handOverBeforeRevoking(provider, earlier.signInId), mode)
+            assertEquals(TokenManager.Revocation.HandedOver, tokens.beginRevocation(provider, earlier.signInId, pendingOnly = true), mode)
             for (app in listOf(tokens, tokenManager(disk.restarted()))) {
                 assertNull(app.tokensToRevoke(provider, earlier.signInId), mode)
                 assertEquals(again, app.getAccount(provider), mode)
                 assertEquals(other, app.pendingTokensToRevoke(provider, other.signInId), mode)
             }
             // Another channel's pending removal is never handed over.
-            assertEquals(TokenManager.HandOver.NOT_OWED, tokens.handOverBeforeRevoking(provider, other.signInId), mode)
+            assertEquals(TokenManager.Revocation.Revoke(other), tokens.beginRevocation(provider, other.signInId, pendingOnly = true), mode)
+            tokens.revocationEnded(other.signInId)
         }
     }
 
@@ -877,7 +885,9 @@ class TokenManagerTest {
             assertTrue(tokens.saveNewSignIn(ProviderAccount(twitch, "a2", "r2", 1L, "streamer", "chan-x")))
             tokens.revocationEnded(earlier.signInId)
             for (app in listOf(tokens, tokenManager(disk.restarted()))) {
-                assertEquals(TokenManager.HandOver.NOT_OWED, app.handOverBeforeRevoking(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
+                val expected = if (unconfirmed) TokenManager.Revocation.Unconfirmed(earlier) else TokenManager.Revocation.Revoke(earlier)
+                assertEquals(expected, app.beginRevocation(twitch, earlier.signInId, pendingOnly = true), "unconfirmed=$unconfirmed")
+                app.revocationEnded(earlier.signInId)
                 assertEquals(earlier, app.pendingTokensToRevoke(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
                 assertEquals(unconfirmed, app.revocationUnconfirmed(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
                 assertEquals(!unconfirmed, app.renewalUnconfirmed(twitch, earlier.signInId), "unconfirmed=$unconfirmed")
@@ -954,6 +964,173 @@ class TokenManagerTest {
             assertEquals(1, restarted.stateOf(provider).signIns.size, "$p ${restarted.stateOf(provider).signIns}")
             assertEquals("a1", restarted.getAccount(provider)?.accessToken, p)
             assertTrue(restarted.pendingRemovalsOf(provider).isEmpty(), p)
+        }
+    }
+
+    /**
+     * Review thread 5080875523 (CodeRabbit, ee1286b): a sign-in that commits on another thread
+     * right after a Disconnect selected the tokens to revoke, before the revocation was recorded
+     * as started, waits until it is recorded and is ordered after it. So it never takes over the
+     * sign-in being revoked, whose tokens may share its grant: that record stays a pending removal
+     * until the outcome, and a failed revocation then hands it over only to a sign-in of its own
+     * channel. The account's Disconnect and an earlier sign-in's, the same channel and another
+     * one, both outcomes, checked again after a restart. Both providers.
+     */
+    @Test
+    fun signInCommittingAtTheSelection_isOrderedAfterTheRevocationStarts() = runTest {
+        for (provider in StreamingProvider.entries) for (earlier in listOf(false, true)) for (sameChannel in listOf(true, false)) for (revoked in listOf(true, false)) {
+            val mode = "${provider.name} earlier=$earlier sameChannel=$sameChannel revoked=$revoked"
+            val disk = FakeTokenStorage()
+            val tokens = TokenManager(disk, Dispatchers.Unconfined, SilentTokenLog)
+            val target = ProviderAccount(provider, "a1", "r1", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(target), mode)
+            val other = ProviderAccount(provider, "b1", "s1", 1L, "someone_else", "chan-o")
+            if (earlier) assertTrue(tokens.saveNewSignIn(other), mode)
+            val again = ProviderAccount(provider, "a2", "r2", 1L, "streamer", if (sameChannel) "chan-x" else "chan-y")
+
+            var signIn: Thread? = null
+            var signInState: Thread.State? = null
+            var saved = false
+            tokens.afterRevocationSelected = { _, _ ->
+                tokens.afterRevocationSelected = { _, _ -> }
+                signIn = Thread { saved = runBlocking { tokens.saveNewSignIn(again) } }.apply { start() }
+                signInState = awaitBlockedOrDone(signIn!!)
+            }
+            val started = tokens.beginRevocation(provider, target.signInId, pendingOnly = earlier)
+            signIn!!.join(5_000)
+
+            assertEquals(TokenManager.Revocation.Revoke(target), started, mode)
+            assertTrue(saved, mode)
+            for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+                assertEquals(again, app.getAccount(provider), mode)
+                // The tokens being revoked are never those of a sign-in already taken over.
+                val record = app.stateOf(provider).record(target.signInId)
+                assertEquals(target, record?.account, "$mode: revoking a sign-in the new sign-in already took over")
+                assertEquals(SignInStatus.PENDING_REMOVAL, record?.status, mode)
+            }
+            assertEquals(Thread.State.BLOCKED, signInState, "$mode: a sign-in committed between the selection and the start of the revocation")
+
+            if (revoked) {
+                assertTrue(tokens.forgetRevokedPending(provider, target.signInId), mode)
+            } else {
+                assertTrue(tokens.handOverAfterRevocation(provider, target.signInId), mode)
+            }
+            tokens.revocationEnded(target.signInId)
+            for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+                assertEquals(again, app.getAccount(provider), mode)
+                if (revoked || sameChannel) {
+                    assertNull(app.tokensToRevoke(provider, target.signInId), mode)
+                } else {
+                    assertEquals(target, app.pendingTokensToRevoke(provider, target.signInId), mode)
+                }
+                if (earlier) assertEquals(other, app.pendingTokensToRevoke(provider, other.signInId), mode)
+            }
+        }
+    }
+
+    /**
+     * Review thread 5080875523: what [TokenManager.beginRevocation] starts when nothing may be
+     * revoked. A same-channel sign-in that committed before it took the sign-in over, so nothing
+     * is revoked; a sign-in that is not stored, or, for an earlier sign-in's removal, is the
+     * account, starts nothing; an unconfirmed revocation starts nothing until acknowledged. None
+     * of these records a revocation as started, so a later sign-in of that channel still takes the
+     * sign-in over. Both providers.
+     */
+    @Test
+    fun beginRevocation_startsNothingWhenNothingMayBeRevoked() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val disk = FakeTokenStorage()
+            val tokens = tokenManager(disk)
+            val first = ProviderAccount(provider, "a1", "r1", 1L, "streamer", "chan-x")
+            val second = ProviderAccount(provider, "a2", "r2", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(first))
+            // Committed before the Disconnect's step: taken over, nothing to revoke.
+            assertTrue(tokens.saveNewSignIn(second))
+            for (pendingOnly in listOf(false, true)) {
+                assertEquals(TokenManager.Revocation.NothingToRevoke, tokens.beginRevocation(provider, first.signInId, pendingOnly), provider.name)
+                assertEquals(TokenManager.Revocation.NothingToRevoke, tokens.beginRevocation(provider, "never-stored", pendingOnly), provider.name)
+            }
+            // An earlier sign-in's removal never revokes the account.
+            assertEquals(TokenManager.Revocation.NothingToRevoke, tokens.beginRevocation(provider, second.signInId, pendingOnly = true), provider.name)
+            val third = ProviderAccount(provider, "a3", "r3", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(third))
+            assertNull(tokens.tokensToRevoke(provider, second.signInId), provider.name)
+            assertEquals(listOf(third.signInId), tokenManager(disk.restarted()).stateOf(provider).signIns.map { it.signInId })
+        }
+
+        // An unconfirmed revocation starts nothing until it is acknowledged, also after a restart.
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val marked = ProviderAccount(twitch, "a1", "r1", 1L, "streamer", "chan-x")
+        assertTrue(tokens.saveNewSignIn(marked))
+        assertEquals(TokenManager.Revocation.Revoke(marked), tokens.beginRevocation(twitch, marked.signInId, pendingOnly = false))
+        assertTrue(tokens.beginRenewal(marked))
+        assertTrue(tokens.markRevocationUnconfirmed(twitch, marked.signInId))
+        tokens.revocationEnded(marked.signInId)
+        for (app in listOf(tokens, tokenManager(disk.restarted()))) {
+            assertEquals(TokenManager.Revocation.Unconfirmed(marked), app.beginRevocation(twitch, marked.signInId, pendingOnly = false))
+            assertEquals(TokenManager.Revocation.Unconfirmed(marked), app.beginRevocation(twitch, marked.signInId, pendingOnly = true))
+        }
+        assertTrue(tokens.acknowledgeUnconfirmedRevocation(twitch, marked.signInId))
+        assertEquals(TokenManager.Revocation.Revoke(marked), tokens.beginRevocation(twitch, marked.signInId, pendingOnly = false))
+    }
+
+    /**
+     * Review thread 5080875523: a retry revokes the tokens stored for the sign-in when it starts,
+     * such as the renewed ones a failed Twitch revocation kept, in this process and after a
+     * restart. A restart forgets that a revocation was in flight, so a new sign-in of the channel
+     * takes the sign-in over again.
+     */
+    @Test
+    fun beginRevocation_retriesWithTheTokensStoredWhenItStarts() = runTest {
+        val disk = FakeTokenStorage()
+        val tokens = tokenManager(disk)
+        val account = ProviderAccount(twitch, "a1", "r1", 1L, "streamer", "chan-x")
+        assertTrue(tokens.saveNewSignIn(account))
+        assertEquals(TokenManager.Revocation.Revoke(account), tokens.beginRevocation(twitch, account.signInId, pendingOnly = false))
+        assertTrue(tokens.beginRenewal(account))
+        val renewed = account.copy(accessToken = "a1-new", refreshToken = "r1-new")
+        assertTrue(tokens.keepRotatedTokens(renewed))
+        // The revocation of the renewed tokens fails.
+        assertTrue(tokens.handOverAfterRevocation(twitch, account.signInId))
+        tokens.revocationEnded(account.signInId)
+        assertEquals(TokenManager.Revocation.Revoke(renewed), tokens.beginRevocation(twitch, account.signInId, pendingOnly = false))
+        tokens.revocationEnded(account.signInId)
+
+        val restarted = tokenManager(disk.restarted())
+        assertEquals(TokenManager.Revocation.Revoke(renewed), restarted.beginRevocation(twitch, account.signInId, pendingOnly = false))
+        val fresh = tokenManager(disk.restarted())
+        val again = ProviderAccount(twitch, "a2", "r2", 1L, "streamer", "chan-x")
+        assertTrue(fresh.saveNewSignIn(again))
+        assertNull(fresh.tokensToRevoke(twitch, account.signInId))
+        assertEquals(TokenManager.Revocation.NothingToRevoke, fresh.beginRevocation(twitch, account.signInId, pendingOnly = true))
+    }
+
+    /**
+     * Review thread 5080875523: when the coroutine that starts a revocation is cancelled as the
+     * step that records it returns, the revocation is recorded as ended before the cancellation
+     * is rethrown, so nothing stays in flight that no revocation will end: a later sign-in of the
+     * channel still takes the sign-in over. Both providers.
+     */
+    @Test
+    fun revocationCancelledAsItStarts_isNotLeftInFlight() = runTest {
+        for (provider in StreamingProvider.entries) {
+            val tokens = TokenManager(FakeTokenStorage(), Dispatchers.Unconfined, SilentTokenLog)
+            val account = ProviderAccount(provider, "a1", "r1", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(account))
+            var result: Result<TokenManager.Revocation>? = null
+            val disconnect = launch(start = CoroutineStart.LAZY) {
+                result = runCatching { tokens.beginRevocation(provider, account.signInId, pendingOnly = false) }
+            }
+            tokens.afterRevocationSelected = { _, _ -> disconnect.cancel() }
+            disconnect.start()
+            advanceUntilIdle()
+            tokens.afterRevocationSelected = { _, _ -> }
+
+            assertTrue(result!!.exceptionOrNull() is CancellationException, "${provider.name}: $result")
+            val again = ProviderAccount(provider, "a2", "r2", 1L, "streamer", "chan-x")
+            assertTrue(tokens.saveNewSignIn(again))
+            assertNull(tokens.tokensToRevoke(provider, account.signInId), provider.name)
         }
     }
 

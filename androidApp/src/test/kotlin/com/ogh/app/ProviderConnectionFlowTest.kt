@@ -19,6 +19,7 @@ import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.UnconfirmedRevocation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
@@ -1247,6 +1249,71 @@ class ProviderConnectionFlowTest {
     }
 
     /**
+     * Review thread 5080875523 (CodeRabbit, ee1286b): Disconnect of the account, or of an earlier
+     * sign-in beside another account, selects the tokens to revoke, and a sign-in of the same
+     * channel commits on another thread right then, before the revocation is recorded as started.
+     * That commit waits and is ordered after it, so the sign-in being revoked is still stored when
+     * its revocation request is made, never already handed over to the new account whose grant its
+     * tokens may share; its outcome is then recorded for it: removed once revoked, handed over
+     * when the revocation fails. The new account stays, also after a restart. Both providers.
+     */
+    @Test
+    fun sameChannelSignInAtTheRevocationStart_neverTakesOverTheSignInBeingRevoked() = flowTest {
+        for (provider in StreamingProvider.entries) for (earlier in listOf(false, true)) for (revokes in listOf(true, false)) {
+            val mode = "${provider.name} earlier=$earlier revokes=$revokes"
+            val app = App(ioDispatcher = Dispatchers.Unconfined)
+            val target = ProviderAccount(provider, "target-access", "target-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+            app.connect(provider) { target }
+            advanceUntilIdle()
+            val other = if (earlier) app.signIn(provider) else null
+            val again = ProviderAccount(provider, "again-access", "again-refresh", Long.MAX_VALUE, "streamer", "chan-x")
+
+            var signIn: Thread? = null
+            var signInState: Thread.State? = null
+            app.tokens.afterRevocationSelected = { _, selected ->
+                if (selected == target.signInId) {
+                    app.tokens.afterRevocationSelected = { _, _ -> }
+                    // The new sign-in's commit, as it runs off the main thread.
+                    signIn = Thread { runBlocking { app.tokens.saveNewSignIn(again) } }.apply { start() }
+                    signInState = awaitBlockedOrDone(signIn!!)
+                }
+            }
+            val gate = CompletableDeferred<Boolean>()
+            app.revocation = gate
+            var storedAtRevocation: ProviderAccount? = null
+            val disconnect = startProviderDisconnect(app.vm, app.tokens, provider) { account ->
+                app.revoked += account
+                storedAtRevocation = app.tokens.stateOf(provider).record(account.signInId)?.account
+                gate.await()
+            }
+            assertNotNull(disconnect, mode)
+            advanceUntilIdle()
+            signIn!!.join(5_000)
+
+            assertEquals(listOf(target), app.revoked, mode)
+            assertEquals(target, storedAtRevocation, "$mode: revoked a sign-in already handed over to the new account")
+            assertEquals(Thread.State.BLOCKED, signInState, "$mode: a sign-in committed between the selection and the start of the revocation")
+            assertEquals(again, app.tokens.getAccount(provider), mode)
+
+            gate.complete(revokes)
+            advanceUntilIdle()
+            val expected = when {
+                !revokes -> "Could not revoke ${provider.displayName} access. Check your connection and try again."
+                earlier -> "Finished removing an earlier ${provider.displayName} sign-in"
+                else -> "${provider.displayName} was connected again during disconnection. The new connection was kept."
+            }
+            assertEquals(expected, app.messages.last(), mode)
+            for (now in listOf(app, app.restarted())) {
+                assertEquals(again, now.tokens.getAccount(provider), mode)
+                // Removed once revoked; handed over to the new sign-in of its channel otherwise.
+                assertNull(now.tokens.tokensToRevoke(provider, target.signInId), mode)
+                if (other != null) assertEquals(other, now.tokens.pendingTokensToRevoke(provider, other.signInId), mode)
+            }
+            assertTrue(app.restarted().row(provider)!!.enabled, mode)
+        }
+    }
+
+    /**
      * Review thread 5074887484 (CodeRabbit, 2026-12-29): a Connect pressed on another thread after
      * a save's change was reduced and checked, before its final attempt check and commit, waits
      * for the commit, so it is ordered after it: the saved sign-in is stored and shown, and the
@@ -1522,8 +1589,10 @@ class ProviderConnectionFlowTest {
         /** Revokes Twitch sign-ins over HTTP as MainActivity does, instead of the gated stand-in. */
         val twitch: TwitchDeviceAuthClient? = null,
         failReads: Boolean = false,
+        /** Where the store's writes run; [Dispatchers.Unconfined] lets another thread write. */
+        ioDispatcher: CoroutineDispatcher = StandardTestDispatcher(scheduler),
     ) {
-        val tokens = TokenManager(disk, StandardTestDispatcher(scheduler), SilentTokenLog)
+        val tokens = TokenManager(disk, ioDispatcher, SilentTokenLog)
         val settings = FlowSettings(tokens).also { it.failReads = failReads }
         val vm = StreamViewModel(providerSettings = settings).apply {
             attachAccounts { tokens.getAccount(it)?.signInId }

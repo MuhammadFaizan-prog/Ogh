@@ -2,8 +2,9 @@ package com.ogh.app.oauth
 
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
@@ -91,7 +92,7 @@ class TokenStoreModelTest {
         val failClosed = mutableSetOf<String>()
         /** Sign-ins whose unconfirmed revocation was stored and not acknowledged. */
         val marked = mutableSetOf<String>()
-        /** Sign-ins whose revocation is in flight ([TokenManager.retireSignIn] until it ends). */
+        /** Sign-ins whose revocation is in flight ([TokenManager.beginRevocation] until it ends). */
         val revoking = mutableSetOf<String>()
         var unreadableSteps = 0
         var counter = 0
@@ -226,37 +227,110 @@ class TokenStoreModelTest {
                 in 45..59 -> {
                     // Disconnect pressed: the sign-in to remove is captured now.
                     val target = removalTarget(tokens.stateOf(provider))
-                    // A pending removal of the account's channel is handed over, not revoked.
-                    val handOver = if (target != null && inFlight.none { it.provider == provider }) {
-                        val owed = awaitsHandOver(tokens.stateOf(provider), target.signInId)
-                        injectFailure()
-                        val result = tokens.handOverBeforeRevoking(provider, target.signInId)
-                        clearFailures()
-                        trace += "$step disconnect ${provider.name} ${target.signInId} handover owed=$owed $result"
-                        check((result == TokenManager.HandOver.NOT_OWED) == !owed) { "handover of ${target.signInId} owed=$owed: $result" }
-                        if (result == TokenManager.HandOver.HANDED_OVER) {
-                            check(tokens.stateOf(provider).record(target.signInId) == null) { "${target.signInId} not handed over" }
-                            removed += target.signInId
-                            failClosed -= target.signInId
-                        } else if (result == TokenManager.HandOver.NOT_SAVED && !tokens.hasUncertainState) {
-                            check(tokens.stateOf(provider).record(target.signInId) != null) { "${target.signInId} dropped by a failed handover" }
+                    if (target != null && inFlight.none { it.provider == provider }) {
+                        val id = target.signInId
+                        val owed = awaitsHandOver(tokens.stateOf(provider), id)
+                        // Sometimes a sign-in commits on another thread right after the tokens to
+                        // revoke are selected, before the revocation is recorded as started: of
+                        // the captured sign-in's channel, or of another one.
+                        val signInAtSelection = random.nextInt(3) == 0
+                        var selectedIn: ProviderState? = null
+                        var concurrent: ProviderAccount? = null
+                        var concurrentSaved = false
+                        var concurrentState: Thread.State? = null
+                        var concurrentThread: Thread? = null
+                        var concurrentError: Throwable? = null
+                        tokens.afterRevocationSelected = { p, selected ->
+                            tokens.afterRevocationSelected = { _, _ -> }
+                            val state = tokens.stateOf(p)
+                            selectedIn = state
+                            if (signInAtSelection && selected == id) {
+                                val channel = target.tokens.channelId.takeIf { it.isNotEmpty() && random.nextInt(4) != 0 }
+                                val signIn = account(p).copy(channelId = channel ?: "channel-$counter")
+                                concurrent = signIn
+                                concurrentThread = Thread {
+                                    try {
+                                        concurrentSaved = runBlocking { tokens.saveNewSignIn(signIn) }
+                                    } catch (e: Throwable) {
+                                        concurrentError = e
+                                    }
+                                }.apply { start() }
+                                concurrentState = awaitBlockedOrDone(concurrentThread!!)
+                            }
                         }
-                        result
-                    } else {
-                        null
-                    }
-                    if (target != null && handOver == TokenManager.HandOver.NOT_OWED) {
-                        // A revocation never starts for a sign-in that shares the account's grant.
-                        check(!awaitsHandOver(tokens.stateOf(provider), target.signInId)) { "revoking ${target.signInId}, which shares the account's grant" }
-                        // The revocation starts now, and sometimes already exchanges the Twitch
-                        // refresh token, so sign-ins of its channel can land while it is in flight.
-                        tokens.retireSignIn(target.signInId)
-                        revoking += target.signInId
-                        val began = provider == StreamingProvider.TWITCH && random.nextInt(3) == 0 &&
-                            tokens.beginRenewal(target.tokens)
-                        if (began) failClosed += target.signInId
-                        inFlight += Removal(provider, target, revokes = random.nextInt(4) != 0, began = began)
-                        trace += "$step disconnect ${provider.name} ${target.signInId} earlier=${target.earlier} began=$began"
+                        injectFailure()
+                        val started = tokens.beginRevocation(provider, id, pendingOnly = target.earlier)
+                        tokens.afterRevocationSelected = { _, _ -> }
+                        concurrentThread?.join(5_000)
+                        clearFailures()
+                        concurrentError?.let { throw it }
+                        trace += "$step disconnect ${provider.name} $id earlier=${target.earlier} owed=$owed $started" +
+                            (concurrent?.let { " + sign-in ${it.signInId} at selection saved=$concurrentSaved" } ?: "")
+                        val handOver = started == TokenManager.Revocation.HandedOver || started == TokenManager.Revocation.HandOverNotSaved
+                        // A pending removal of the account's channel is handed over, not revoked.
+                        check(handOver == owed) { "handover of $id owed=$owed: $started" }
+                        when (started) {
+                            TokenManager.Revocation.HandedOver -> {
+                                check(tokens.stateOf(provider).record(id) == null) { "$id not handed over" }
+                                removed += id
+                                failClosed -= id
+                            }
+                            TokenManager.Revocation.HandOverNotSaved -> if (!tokens.hasUncertainState) {
+                                check(tokens.stateOf(provider).record(id) != null) { "$id dropped by a failed handover" }
+                            }
+                            is TokenManager.Revocation.Unconfirmed ->
+                                check(started.account == target.tokens && tokens.stateOf(provider).record(id)?.revocationUnconfirmed == true) {
+                                    "$id reported unconfirmed without its mark"
+                                }
+                            TokenManager.Revocation.NothingToRevoke -> check(tokens.stateOf(provider).record(id) == null) {
+                                "$id stored but nothing to revoke"
+                            }
+                            is TokenManager.Revocation.Revoke -> {
+                                val selected = checkNotNull(selectedIn) { "$id revoked without a selection" }
+                                // The tokens revoked are the captured sign-in's own, selected while it
+                                // did not share the account's grant.
+                                check(started.tokens == selected.record(id)?.account) { "revoking tokens of $id that are not stored for it" }
+                                check(!awaitsHandOver(selected, id)) { "revoking $id, which shares the account's grant" }
+                                revoking += id
+                            }
+                        }
+                        // The sign-in that committed at the selection: ordered after the
+                        // revocation was recorded as started, so it never took the record over.
+                        concurrent?.let { signIn ->
+                            if (concurrentSaved) {
+                                val before = checkNotNull(selectedIn)
+                                val handedOver = before.signIns.filter {
+                                    isSameChannel(it.account, signIn) && !it.renewalStarted && it.signInId !in revoking
+                                }
+                                removed += handedOver.map { it.signInId }
+                                if (handedOver.any { marked.remove(it.signInId) }) marked += signIn.signInId
+                                handedOver.forEach { failClosed -= it.signInId }
+                                latest[provider] = signIn.signInId
+                                mayHaveLostAccount -= provider
+                            }
+                            // A failed write whose result is unknown can only have made the account
+                            // unknown; a later commit in this step makes that state durable.
+                            if (tokens.hasUncertainState) mayHaveLostAccount += provider
+                            // Revoked tokens never belong to a sign-in already handed over to the
+                            // account of its channel: its record stays until the outcome.
+                            if (started is TokenManager.Revocation.Revoke && !tokens.hasUncertainState) {
+                                check(tokens.stateOf(provider).record(id)?.account == started.tokens) {
+                                    "revoking $id, which ${signIn.signInId} of its channel took over before its revocation started"
+                                }
+                            }
+                            check(concurrentState == Thread.State.BLOCKED) {
+                                "a sign-in committed between the selection and the start of revoking $id"
+                            }
+                        }
+                        if (started is TokenManager.Revocation.Revoke) {
+                            // Sometimes the revocation already exchanges the Twitch refresh token,
+                            // so sign-ins of its channel can land while it is in flight.
+                            val began = provider == StreamingProvider.TWITCH && random.nextInt(3) == 0 &&
+                                tokens.beginRenewal(started.tokens)
+                            if (began) failClosed += id
+                            inFlight += Removal(provider, target.copy(tokens = started.tokens), revokes = random.nextInt(4) != 0, began = began)
+                            trace += "$step revoking ${provider.name} $id began=$began"
+                        }
                     }
                 }
                 in 60..79 -> {
@@ -497,7 +571,7 @@ class TokenStoreModelTest {
     }
 
     private fun TestScope.store(disk: FakeTokenStorage, shared: FakeTokenStorage) =
-        TokenManager(disk, StandardTestDispatcher(testScheduler), SilentTokenLog, shared)
+        TokenManager(disk, Dispatchers.Unconfined, SilentTokenLog, shared)
 
     private companion object {
         const val SEEDS = 400

@@ -228,7 +228,12 @@ each operation touches only the sign-in it captured when it started:
   cannot be stored, or never runs because the revocation was cancelled, the
   stored state still owes it: the next Disconnect of that sign-in hands it over
   instead of revoking it, and when that cannot be stored either, it revokes
-  nothing and says so.
+  nothing and says so. When a Disconnect's revocation starts, the choice between
+  a handover and a revocation, the tokens it revokes, and the record that it is
+  in flight are made in one step under the same lock, so a sign-in of that
+  channel commits either before that step (it has taken the sign-in over, and
+  nothing is revoked) or after it (it finds the revocation in flight), never in
+  between.
 - Disconnect chooses what to remove when it is pressed, from what is stored then:
   the oldest pending removal while there is one, which leaves the account, its
   destination and its switch alone and does not hold up Go Live, otherwise the
